@@ -3,16 +3,20 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use bollard::models::HostConfig;
+use bollard::{
+    Docker,
+    models::{HostConfig, NetworkCreateRequest},
+};
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, DbErr, EntityTrait};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::{
     AppState,
+    config::AppConfig,
     endpoints::server::send_message,
     models::{
         self,
@@ -28,6 +32,33 @@ pub fn harden_ars_host_config(host_config: HostConfig) -> HostConfig {
         cap_drop: Some(vec!["ALL".to_string()]),
         security_opt: Some(vec!["no-new-privileges".to_string()]),
         ..host_config
+    }
+}
+
+/// Creates the server network unless it exists. In the compose setup it already does, since the
+/// backend container joins it.
+pub async fn ensure_server_network(docker: &Docker) -> Result<(), ArsaError> {
+    let name = &AppConfig::get().server_network;
+    match docker.inspect_network(name, None).await {
+        Ok(_) => Ok(()),
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => {
+            println!("Creating Docker network {name} for the servers");
+            docker
+                .create_network(NetworkCreateRequest {
+                    name: name.clone(),
+                    driver: Some("bridge".to_string()),
+                    labels: Some(HashMap::from([(
+                        "de.grad.arsa".to_string(),
+                        "true".to_string(),
+                    )])),
+                    ..Default::default()
+                })
+                .await?;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
     }
 }
 

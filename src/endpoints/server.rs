@@ -1749,7 +1749,7 @@ pub async fn create_server_container(
     server: &models::server::Model,
 ) -> Result<(), ArsaError> {
     let container_name = uuid.to_string();
-    let network = "bridge".to_string();
+    let network = AppConfig::get().server_network.clone();
 
     let config = &server.config;
     let bind_port = config.bind_port.to_string();
@@ -1782,13 +1782,16 @@ pub async fn create_server_container(
             host_port: Some(a2s_port),
         }]),
     );
-    port_bindings.insert(
-        rcon_port_udp.clone(),
-        Some(vec![PortBinding {
-            host_ip: Some("0.0.0.0".to_string()),
-            host_port: Some(rcon_port),
-        }]),
-    );
+    // The backend reaches RCON over the server network, so the host only needs it for outside tools.
+    if AppConfig::get().publish_rcon {
+        port_bindings.insert(
+            rcon_port_udp.clone(),
+            Some(vec![PortBinding {
+                host_ip: Some("0.0.0.0".to_string()),
+                host_port: Some(rcon_port),
+            }]),
+        );
+    }
 
     let config = AppConfig::get();
 
@@ -1836,7 +1839,7 @@ pub async fn create_server_container(
     let host_config = harden_ars_host_config(HostConfig {
         mounts: Some(mounts),
         port_bindings: Some(port_bindings),
-        network_mode: Some("bridge".to_string()),
+        network_mode: Some(network.clone()),
         ..Default::default()
     });
 

@@ -106,6 +106,9 @@ async fn main() -> anyhow::Result<()> {
     println!("Using oidc issuer: {}", config.oidc_issuer);
 
     let docker = Docker::connect_with_defaults().expect("Couldn't connect to docker");
+    shared::ensure_server_network(&docker)
+        .await
+        .map_err(|e| anyhow::anyhow!("Couldn't set up the server network: {:?}", e))?;
     let ip = std::env::var("ARSA_IP_ADDR")
         .ok()
         .and_then(|s| s.parse::<IpAddr>().ok())
