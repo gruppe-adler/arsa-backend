@@ -37,3 +37,4 @@ tower = "0.5.3"
 dotenvy = "0.15.7"
 openidconnect = "4.0.1"
 axum-cookie = "0.3.0"
+a2s = { version = "0.6.1", features = ["async"] }

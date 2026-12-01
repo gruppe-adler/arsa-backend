@@ -59,6 +59,7 @@ mod config;
 mod endpoints;
 mod middleware;
 mod models;
+mod server_query;
 mod shared;
 
 #[derive(OpenApi)]
@@ -92,6 +93,10 @@ pub struct AppState {
     >,
     pub oauth_states: tokio::sync::RwLock<HashMap<String, OidcAuthState>>,
     pub sessions: tokio::sync::RwLock<HashMap<String, Claims>>,
+    /// A2S pollers of running servers
+    pub pollers: tokio::sync::RwLock<HashMap<uuid::Uuid, CancellationToken>>,
+    /// What each running server last reported over A2S
+    pub live: tokio::sync::RwLock<HashMap<uuid::Uuid, server_query::LiveStatus>>,
 }
 
 #[tokio::main]
@@ -187,6 +192,7 @@ async fn main() -> anyhow::Result<()> {
         .routes(routes!(get_crash_log))
         .routes(routes!(delete_log))
         .routes(routes!(get_player_log))
+        .routes(routes!(get_live_players))
         .routes(routes!(get_stats))
         .routes(routes!(get_size_method))
         .routes(routes!(get_profile_files))
@@ -241,6 +247,8 @@ async fn main() -> anyhow::Result<()> {
         watchers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
         sessions: tokio::sync::RwLock::new(HashMap::new()),
         oauth_states: RwLock::new(HashMap::new()),
+        pollers: RwLock::new(HashMap::new()),
+        live: RwLock::new(HashMap::new()),
     });
 
     update_container_status(&app_state)
@@ -345,8 +353,11 @@ fn watch_containers(state: &Arc<AppState>) -> (JoinHandle<()>, CancellationToken
                         && let Ok(id) = Uuid::parse_str(name.trim_start_matches('/'))
                     {
                         if action == "start" {
-                            let _ = update_is_running_by_id(&state, &id, true).await;
+                            if update_is_running_by_id(&state, &id, true).await.is_ok() {
+                                server_query::start_poller(&state, id).await;
+                            }
                         } else if action == "die" {
+                            server_query::stop_poller(&state, id).await;
                             let _ = update_is_running_by_id(&state, &id, false).await;
                         }
                     }
@@ -477,7 +488,13 @@ async fn update_container_status(state: &Arc<AppState>) -> Result<(), ArsaError>
         {
             let is_running = status == ContainerSummaryStateEnum::RUNNING
                 || status == ContainerSummaryStateEnum::RESTARTING;
-            let _ = update_is_running_by_id(state, &id, is_running).await;
+            if update_is_running_by_id(state, &id, is_running)
+                .await
+                .is_ok()
+                && is_running
+            {
+                server_query::start_poller(state, id).await;
+            }
         }
     }
 
