@@ -22,6 +22,11 @@ pub enum LogAction {
     ServerLogDeleted,
     #[sea_orm(num_value = 6)]
     ImagePullStarted,
+    // 7 is RconCommand in gruppe-adler/arsa-backend#61
+    #[sea_orm(num_value = 8)]
+    ImagePullFinished,
+    #[sea_orm(num_value = 9)]
+    ImagePullFailed,
 }
 
 #[sea_orm::model]

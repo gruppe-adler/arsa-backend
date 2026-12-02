@@ -46,35 +46,65 @@ use crate::{
     shared::{AppJson, ArsaError, harden_ars_host_config, log_action},
 };
 
+/// How often a pull is tried before it counts as failed. Large layers sometimes fail on a dropped
+/// connection.
+const PULL_ATTEMPTS: usize = 2;
+
+/// Pulls a branch's image in the background. Once it succeeded, the containers of the image it
+/// replaced are removed, so the servers get one with the new image on their next start, and the
+/// old image is removed. If it fails, nothing is removed, the status becomes `RecreatingFailure`
+/// and the pull's log stays, so the error can still be read.
 pub async fn pull_image(state: &Arc<AppState>, branch: &Branch, actor: String) {
     let image_name = get_image_name(branch);
 
     println!("Pulling: {}", image_name);
 
-    let mut create = state.docker.create_image(
-        Some(CreateImageOptions {
-            from_image: Some(image_name.to_owned()),
-            ..Default::default()
-        }),
-        None,
-        None,
-    );
-
     if let Err(err) = status_update(state, models::server::ArsStatus::Recreating).await {
         println!("{:?}", err);
     }
 
-    let _ = log_action(state, LogAction::ImagePullStarted, None, Some(actor)).await;
+    let _ = log_action(
+        state,
+        LogAction::ImagePullStarted,
+        None,
+        Some(actor.clone()),
+    )
+    .await;
 
-    let pull_id = Uuid::new_v4();
+    let old_image = state
+        .docker
+        .inspect_image(&image_name)
+        .await
+        .ok()
+        .and_then(|image| image.id);
 
     let state = state.clone();
     tokio::spawn(async move {
-        while let Some(msg) = create.next().await {
-            if let Err(err) = send_pull_message(&state, &pull_id, msg).await {
-                println!("{:?}", err);
+        clear_pull_logs(&state).await;
+
+        let pull_id = Uuid::new_v4();
+        let mut result = Ok(());
+        for attempt in 1..=PULL_ATTEMPTS {
+            result = run_pull(&state, &image_name, &pull_id).await;
+            match &result {
+                Ok(()) => break,
+                Err(err) => eprintln!(
+                    "Pulling {image_name} failed (attempt {attempt} of {PULL_ATTEMPTS}): {err}"
+                ),
             }
         }
+
+        if result.is_err() {
+            if let Err(err) =
+                status_update(&state, models::server::ArsStatus::RecreatingFailure).await
+            {
+                println!("{:?}", err);
+            }
+            let _ = log_action(&state, LogAction::ImagePullFailed, None, Some(actor)).await;
+            return;
+        }
+
+        remove_replaced_image(&state, &image_name, old_image).await;
 
         if let Err(err) = send_message(
             &state,
@@ -96,7 +126,150 @@ pub async fn pull_image(state: &Arc<AppState>, branch: &Branch, actor: String) {
         {
             println!("{:?}", err);
         }
+
+        let _ = log_action(&state, LogAction::ImagePullFinished, None, Some(actor)).await;
     });
+}
+
+/// Runs one pull and forwards its progress. Fails if Docker reported an error, or if the image
+/// doesn't exist afterwards.
+async fn run_pull(state: &Arc<AppState>, image_name: &str, pull_id: &Uuid) -> Result<(), String> {
+    let mut stream = state.docker.create_image(
+        Some(CreateImageOptions {
+            from_image: Some(image_name.to_owned()),
+            ..Default::default()
+        }),
+        None,
+        None,
+    );
+
+    let mut error = None;
+    while let Some(msg) = stream.next().await {
+        if let Some(err) = pull_error(&msg) {
+            error = Some(err);
+        }
+        if let Err(err) = send_pull_message(state, pull_id, msg).await {
+            println!("{:?}", err);
+        }
+    }
+
+    if let Some(err) = error {
+        return Err(err);
+    }
+    match state.docker.inspect_image(image_name).await {
+        Ok(_) => Ok(()),
+        Err(err) => Err(format!("the image is missing after the pull: {err}")),
+    }
+}
+
+/// The error in a message of the pull stream, if it is one.
+fn pull_error(msg: &Result<CreateImageInfo, bollard::errors::Error>) -> Option<String> {
+    match msg {
+        Err(err) => Some(err.to_string()),
+        Ok(info) => info.error_detail.as_ref().map(|detail| {
+            detail
+                .message
+                .clone()
+                .unwrap_or_else(|| "unknown error".to_string())
+        }),
+    }
+}
+
+/// Removes the logs of earlier pulls, such as failed ones, and tells the clients to drop them.
+async fn clear_pull_logs(state: &Arc<AppState>) {
+    let logs = match models::pull_log::Entity::find().all(&state.db).await {
+        Ok(logs) => logs,
+        Err(err) => {
+            println!("{:?}", err);
+            return;
+        }
+    };
+    let mut pull_ids: Vec<Uuid> = logs.into_iter().map(|log| log.pull_id).collect();
+    pull_ids.sort();
+    pull_ids.dedup();
+
+    if let Err(err) = models::pull_log::Entity::delete_many()
+        .exec(&state.db)
+        .await
+    {
+        println!("{:?}", err);
+        return;
+    }
+    for pull_id in pull_ids {
+        let _ = send_message(
+            state,
+            &ServerStatusUpdates::CreateImageFinished {
+                pull_id: pull_id.to_string(),
+            },
+        );
+    }
+}
+
+/// Stops and removes the containers of the image a pull replaced, then removes that image. Does
+/// nothing if the pull didn't change the image.
+async fn remove_replaced_image(state: &Arc<AppState>, image_name: &str, old_image: Option<String>) {
+    let Some(old_image) = old_image else {
+        return;
+    };
+    let new_image = state
+        .docker
+        .inspect_image(image_name)
+        .await
+        .ok()
+        .and_then(|image| image.id);
+    if new_image.as_deref() == Some(old_image.as_str()) {
+        return;
+    }
+
+    // The tag already points to the new image, so look the containers up by the old image's id.
+    let filters = HashMap::from([("ancestor".to_string(), vec![old_image.clone()])]);
+    let containers = match state
+        .docker
+        .list_containers(Some(
+            ListContainersOptionsBuilder::new()
+                .all(true)
+                .filters(&filters)
+                .build(),
+        ))
+        .await
+    {
+        Ok(containers) => containers,
+        Err(err) => {
+            eprintln!("Can't list the containers of the replaced image {old_image}: {err}");
+            return;
+        }
+    };
+
+    for container in containers {
+        let Some(id) = container.id else {
+            continue;
+        };
+        // Stopping a container that isn't running fails, which is fine before removing it.
+        let _ = state.docker.stop_container(&id, None).await;
+        if let Err(err) = state
+            .docker
+            .remove_container(
+                &id,
+                Some(RemoveContainerOptionsBuilder::new().force(true).build()),
+            )
+            .await
+        {
+            eprintln!("Can't remove container {id} of the replaced image: {err}");
+        }
+    }
+
+    // Without force, Docker keeps the image if another tag or a container still uses it.
+    if let Err(err) = state
+        .docker
+        .remove_image(
+            &old_image,
+            Some(RemoveImageOptionsBuilder::new().build()),
+            None,
+        )
+        .await
+    {
+        eprintln!("Kept the replaced image {old_image}: {err}");
+    }
 }
 
 pub async fn send_pull_message(
@@ -560,58 +733,8 @@ pub async fn get_pull_image(
         return Err(ArsaError::BadRequest);
     }
 
-    let image_name = get_image_name(&branch.branch);
-
-    let inspect_result = state
-        .docker
-        .inspect_image(&get_image_name(&branch.branch))
-        .await;
-
-    if let Ok(inspect_result) = inspect_result {
-        let mut filters: HashMap<String, Vec<String>> = HashMap::new();
-        filters.insert("ancestor".to_string(), vec![image_name.clone()]);
-
-        let containers = state
-            .docker
-            .list_containers(Some(
-                ListContainersOptionsBuilder::new()
-                    .all(true)
-                    .filters(&filters)
-                    .build(),
-            ))
-            .await?;
-
-        for container in containers {
-            let container_name = container
-                .names
-                .unwrap_or_default()
-                .first()
-                .cloned()
-                .unwrap_or_default();
-            let container_name = &container_name.trim_matches('/');
-            state.docker.stop_container(container_name, None).await?;
-
-            state
-                .docker
-                .remove_container(
-                    container_name,
-                    Some(RemoveContainerOptionsBuilder::new().force(true).build()),
-                )
-                .await?;
-        }
-
-        if let Some(image_id) = inspect_result.id {
-            state
-                .docker
-                .remove_image(
-                    &image_id,
-                    Some(RemoveImageOptionsBuilder::new().force(true).build()),
-                    None,
-                )
-                .await?;
-        }
-    }
-
+    // The servers keep running while the image downloads. Their containers are replaced once the
+    // pull succeeded, see pull_image.
     pull_image(&state, &branch.branch, claims.get_user()).await;
 
     Ok(AppJson(SuccessResponse { success: true }))
@@ -627,4 +750,42 @@ pub async fn get_status(
     State(state): State<Arc<AppState>>,
 ) -> Result<AppJson<crate::models::server::ArsStatus>, ArsaError> {
     Ok(AppJson(state.status.lock().await.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bollard::models::ErrorDetail;
+
+    #[test]
+    fn finds_errors_in_the_pull_stream() {
+        let progress = CreateImageInfo {
+            status: Some("Downloading".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(pull_error(&Ok(progress)), None);
+
+        let failed = CreateImageInfo {
+            error_detail: Some(ErrorDetail {
+                code: None,
+                message: Some("unexpected EOF".to_string()),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(pull_error(&Ok(failed)), Some("unexpected EOF".to_string()));
+
+        let without_message = CreateImageInfo {
+            error_detail: Some(ErrorDetail::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            pull_error(&Ok(without_message)),
+            Some("unknown error".to_string())
+        );
+
+        let stream_error = bollard::errors::Error::DockerStreamError {
+            error: "connection reset".to_string(),
+        };
+        assert!(pull_error(&Err(stream_error)).is_some());
+    }
 }
