@@ -170,6 +170,11 @@ pub enum ServerStatusUpdates {
         uuid: String,
         status: crate::server_query::LiveStatus,
     },
+    /// A message a server sent over RCON (chat, joins and leaves, ...)
+    RconMessage {
+        uuid: String,
+        message: String,
+    },
     LogUpdate {
         log: crate::endpoints::log::GlobalLog,
     },

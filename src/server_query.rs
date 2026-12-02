@@ -107,6 +107,7 @@ async fn poll_loop(state: Arc<AppState>, id: Uuid, token: CancellationToken) {
                 Err(err) => {
                     report(
                         &mut last_error,
+                        "A2S",
                         id,
                         format!("can't resolve the address: {err:?}"),
                     );
@@ -121,6 +122,7 @@ async fn poll_loop(state: Arc<AppState>, id: Uuid, token: CancellationToken) {
             Err(err) => {
                 report(
                     &mut last_error,
+                    "A2S",
                     id,
                     format!("no answer from {target}: {err}"),
                 );
@@ -160,9 +162,11 @@ async fn poll_loop(state: Arc<AppState>, id: Uuid, token: CancellationToken) {
     }
 }
 
-fn report(last_error: &mut Option<String>, id: Uuid, message: String) {
+/// Logs a problem unless it's the same as the last one, so a server that is still starting up
+/// doesn't fill the log.
+pub fn report(last_error: &mut Option<String>, protocol: &str, id: Uuid, message: String) {
     if last_error.as_deref() != Some(&message) {
-        eprintln!("A2S: server {id}: {message}");
+        eprintln!("{protocol}: server {id}: {message}");
         *last_error = Some(message);
     }
 }
@@ -281,15 +285,22 @@ fn join_split(mut parts: Vec<Vec<u8>>) -> Result<Vec<u8>, A2sError> {
 }
 
 /// The address of the server's A2S port on the server network.
-///
-/// Returns `None` while the container isn't reachable yet. A container that isn't on the server
-/// network, because it was created before ARSA used one, is connected to it.
 async fn resolve_addr(state: &Arc<AppState>, id: Uuid) -> Result<Option<SocketAddr>, ArsaError> {
     let server = models::server::Entity::find_by_id(id)
         .one(&state.db)
         .await?
         .ok_or(ArsaError::NotFound)?;
 
+    Ok(server_ip(state, id)
+        .await?
+        .map(|ip| SocketAddr::new(ip, server.config.a2s.port)))
+}
+
+/// The server container's address on the server network.
+///
+/// Returns `None` while the container isn't reachable yet. A container that isn't on the server
+/// network, because it was created before ARSA used one, is connected to it.
+pub async fn server_ip(state: &Arc<AppState>, id: Uuid) -> Result<Option<IpAddr>, ArsaError> {
     let network = &AppConfig::get().server_network;
     let container = state
         .docker
@@ -297,11 +308,11 @@ async fn resolve_addr(state: &Arc<AppState>, id: Uuid) -> Result<Option<SocketAd
         .await?;
 
     if let Some(ip) = container_ip(&container, network) {
-        return Ok(Some(SocketAddr::new(ip, server.config.a2s.port)));
+        return Ok(Some(ip));
     }
 
     if !is_on_network(&container, network) {
-        println!("A2S: connecting server {id} to network {network}");
+        println!("Connecting server {id} to network {network}");
         state
             .docker
             .connect_network(

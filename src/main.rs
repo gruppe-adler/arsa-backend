@@ -59,6 +59,7 @@ mod config;
 mod endpoints;
 mod middleware;
 mod models;
+mod rcon;
 mod server_query;
 mod shared;
 
@@ -97,6 +98,8 @@ pub struct AppState {
     pub pollers: tokio::sync::RwLock<HashMap<uuid::Uuid, CancellationToken>>,
     /// What each running server last reported over A2S
     pub live: tokio::sync::RwLock<HashMap<uuid::Uuid, server_query::LiveStatus>>,
+    /// RCON connections of running servers
+    pub rcon: tokio::sync::RwLock<HashMap<uuid::Uuid, rcon::RconSession>>,
 }
 
 #[tokio::main]
@@ -249,6 +252,7 @@ async fn main() -> anyhow::Result<()> {
         oauth_states: RwLock::new(HashMap::new()),
         pollers: RwLock::new(HashMap::new()),
         live: RwLock::new(HashMap::new()),
+        rcon: RwLock::new(HashMap::new()),
     });
 
     update_container_status(&app_state)
@@ -354,10 +358,10 @@ fn watch_containers(state: &Arc<AppState>) -> (JoinHandle<()>, CancellationToken
                     {
                         if action == "start" {
                             if update_is_running_by_id(&state, &id, true).await.is_ok() {
-                                server_query::start_poller(&state, id).await;
+                                server_started(&state, id).await;
                             }
                         } else if action == "die" {
-                            server_query::stop_poller(&state, id).await;
+                            server_stopped(&state, id).await;
                             let _ = update_is_running_by_id(&state, &id, false).await;
                         }
                     }
@@ -466,6 +470,17 @@ async fn send_close_message(
         .await;
 }
 
+/// Starts talking to a server whose container started.
+async fn server_started(state: &Arc<AppState>, id: Uuid) {
+    server_query::start_poller(state, id).await;
+    rcon::start_session(state, id).await;
+}
+
+async fn server_stopped(state: &Arc<AppState>, id: Uuid) {
+    rcon::stop_session(state, id).await;
+    server_query::stop_poller(state, id).await;
+}
+
 async fn update_container_status(state: &Arc<AppState>) -> Result<(), ArsaError> {
     let mut filters = HashMap::new();
     filters.insert("label", vec!["de.grad.arsa.version"]);
@@ -493,7 +508,7 @@ async fn update_container_status(state: &Arc<AppState>) -> Result<(), ArsaError>
                 .is_ok()
                 && is_running
             {
-                server_query::start_poller(state, id).await;
+                server_started(state, id).await;
             }
         }
     }

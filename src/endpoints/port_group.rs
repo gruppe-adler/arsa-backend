@@ -500,6 +500,7 @@ mod tests {
             sessions: RwLock::new(HashMap::new()),
             pollers: RwLock::new(HashMap::new()),
             live: RwLock::new(HashMap::new()),
+            rcon: RwLock::new(HashMap::new()),
         })
     }
 
