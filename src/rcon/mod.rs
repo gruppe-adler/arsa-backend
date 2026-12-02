@@ -33,9 +33,17 @@ pub struct RconSession {
 
 impl RconSession {
     /// The connection, while the session has one.
-    #[allow(dead_code)] // Used by the command endpoints
     pub async fn client(&self) -> Option<RconClient> {
         self.client.lock().await.clone()
+    }
+
+    /// A session that already has a connection and doesn't reconnect
+    #[cfg(test)]
+    pub fn with_client(client: RconClient) -> Self {
+        RconSession {
+            token: CancellationToken::new(),
+            client: Arc::new(Mutex::new(Some(client))),
+        }
     }
 }
 

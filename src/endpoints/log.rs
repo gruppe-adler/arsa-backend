@@ -25,6 +25,9 @@ pub struct GlobalLog {
     pub actor: String,
 
     pub timestamp: chrono::DateTime<Utc>,
+
+    /// More about the action, such as the RCON command that was sent
+    pub detail: Option<String>,
 }
 
 #[utoipa::path(
@@ -74,6 +77,7 @@ pub async fn get_global_logs(
                 actor_id,
                 actor,
                 timestamp: log.timestamp,
+                detail: log.detail,
             }
         })
         .collect::<Vec<_>>();

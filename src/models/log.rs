@@ -22,6 +22,8 @@ pub enum LogAction {
     ServerLogDeleted,
     #[sea_orm(num_value = 6)]
     ImagePullStarted,
+    #[sea_orm(num_value = 7)]
+    RconCommand,
 }
 
 #[sea_orm::model]
@@ -41,6 +43,9 @@ pub struct Model {
     pub actor: BelongsTo<Option<super::user::Entity>>,
 
     pub timestamp: chrono::DateTime<Utc>,
+
+    /// More about the action, such as the RCON command that was sent
+    pub detail: Option<String>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

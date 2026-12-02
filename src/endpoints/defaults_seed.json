@@ -15,7 +15,7 @@
       "port": 19999,
       "password": "mE*mueuJnG27@LZrgK4pLjEL",
       "maxClients": 16,
-      "permission": "monitor",
+      "permission": "admin",
       "blacklist": [],
       "whitelist": []
     },

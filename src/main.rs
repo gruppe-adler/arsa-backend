@@ -44,7 +44,8 @@ use uuid::Uuid;
 use crate::{
     config::AppConfig,
     endpoints::{
-        auth::*, defaults::*, image::*, log::*, port_group::*, server::*, settings::*, workshop::*,
+        auth::*, defaults::*, image::*, log::*, port_group::*, rcon::*, server::*, settings::*,
+        workshop::*,
     },
     middleware::{auth_middleware, get_claims},
     models::{
@@ -62,6 +63,8 @@ mod models;
 mod rcon;
 mod server_query;
 mod shared;
+#[cfg(test)]
+mod test_support;
 
 #[derive(OpenApi)]
 #[openapi(
@@ -73,6 +76,7 @@ mod shared;
         (name = "log", description = "Global log endpoints"),
         (name = "defaults", description = "Global server defaults endpoints"),
         (name = "port-group", description = "Port group endpoints"),
+        (name = "rcon", description = "RCON commands for running servers"),
         (name = "settings", description = "Host-wide settings endpoints"),
         (name = "auth", description = "Authentication endpoints")
     ),
@@ -196,6 +200,11 @@ async fn main() -> anyhow::Result<()> {
         .routes(routes!(delete_log))
         .routes(routes!(get_player_log))
         .routes(routes!(get_live_players))
+        .routes(routes!(post_rcon_command))
+        .routes(routes!(get_rcon_players))
+        .routes(routes!(post_rcon_kick))
+        .routes(routes!(post_rcon_ban))
+        .routes(routes!(post_rcon_unban))
         .routes(routes!(get_stats))
         .routes(routes!(get_size_method))
         .routes(routes!(get_profile_files))

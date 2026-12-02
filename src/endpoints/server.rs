@@ -1786,7 +1786,7 @@ pub async fn create_server_container(
 
     fs::write(
         get_config_json_path(&uuid).await?,
-        serde_json::to_string(&config).unwrap(),
+        serde_json::to_string(&container_config(config)).unwrap(),
     )
     .await?;
 
@@ -1918,6 +1918,14 @@ pub async fn create_server_container(
     Ok(())
 }
 
+/// The config the server container gets. RCON always runs with `admin` permission: ARSA is the
+/// only RCON client and decides itself which of its users may run which command.
+fn container_config(config: &models::server::ServerConfig) -> models::server::ServerConfig {
+    let mut config = config.clone();
+    config.rcon.permission = "admin".to_string();
+    config
+}
+
 async fn create_dirs(uuid: Uuid) -> Result<(), ArsaError> {
     fs::create_dir_all(get_config_path(&uuid).await?).await?;
     fs::create_dir_all(get_profiles_path(&uuid).await?).await?;
@@ -1926,7 +1934,22 @@ async fn create_dirs(uuid: Uuid) -> Result<(), ArsaError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{complete_utf8_len, port_in_use_error, read_log_from_offset};
+    use super::{complete_utf8_len, container_config, port_in_use_error, read_log_from_offset};
+
+    #[test]
+    fn container_runs_rcon_as_admin() {
+        let seed: crate::models::defaults::Model =
+            serde_json::from_str(include_str!("defaults_seed.json")).unwrap();
+        let mut config = seed.config;
+        config.rcon.permission = "monitor".to_string();
+
+        let written = container_config(&config);
+
+        assert_eq!(written.rcon.permission, "admin");
+        assert_eq!(written.rcon.password, config.rcon.password);
+        // The stored config stays as it was.
+        assert_eq!(config.rcon.permission, "monitor");
+    }
 
     #[tokio::test]
     async fn reads_log_incrementally() {
