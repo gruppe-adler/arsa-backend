@@ -165,6 +165,16 @@ pub enum ServerStatusUpdates {
         uuid: String,
         player_count: u32,
     },
+    /// Sent after every successful A2S poll of a running server
+    PlayersUpdate {
+        uuid: String,
+        status: crate::server_query::LiveStatus,
+    },
+    /// A message a server sent over RCON (chat, joins and leaves, ...)
+    RconMessage {
+        uuid: String,
+        message: String,
+    },
     LogUpdate {
         log: crate::endpoints::log::GlobalLog,
     },

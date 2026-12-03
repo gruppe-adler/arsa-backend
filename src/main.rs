@@ -44,7 +44,8 @@ use uuid::Uuid;
 use crate::{
     config::AppConfig,
     endpoints::{
-        auth::*, defaults::*, image::*, log::*, port_group::*, server::*, settings::*, workshop::*,
+        auth::*, defaults::*, image::*, log::*, port_group::*, rcon::*, server::*, settings::*,
+        workshop::*,
     },
     middleware::{auth_middleware, get_claims},
     models::{
@@ -59,7 +60,11 @@ mod config;
 mod endpoints;
 mod middleware;
 mod models;
+mod rcon;
+mod server_query;
 mod shared;
+#[cfg(test)]
+mod test_support;
 
 #[derive(OpenApi)]
 #[openapi(
@@ -71,6 +76,7 @@ mod shared;
         (name = "log", description = "Global log endpoints"),
         (name = "defaults", description = "Global server defaults endpoints"),
         (name = "port-group", description = "Port group endpoints"),
+        (name = "rcon", description = "RCON commands for running servers"),
         (name = "settings", description = "Host-wide settings endpoints"),
         (name = "auth", description = "Authentication endpoints")
     ),
@@ -92,6 +98,12 @@ pub struct AppState {
     >,
     pub oauth_states: tokio::sync::RwLock<HashMap<String, OidcAuthState>>,
     pub sessions: tokio::sync::RwLock<HashMap<String, Claims>>,
+    /// A2S pollers of running servers
+    pub pollers: tokio::sync::RwLock<HashMap<uuid::Uuid, CancellationToken>>,
+    /// What each running server last reported over A2S
+    pub live: tokio::sync::RwLock<HashMap<uuid::Uuid, server_query::LiveStatus>>,
+    /// RCON connections of running servers
+    pub rcon: tokio::sync::RwLock<HashMap<uuid::Uuid, rcon::RconSession>>,
 }
 
 #[tokio::main]
@@ -106,6 +118,9 @@ async fn main() -> anyhow::Result<()> {
     println!("Using oidc issuer: {}", config.oidc_issuer);
 
     let docker = Docker::connect_with_defaults().expect("Couldn't connect to docker");
+    shared::ensure_server_network(&docker)
+        .await
+        .map_err(|e| anyhow::anyhow!("Couldn't set up the server network: {:?}", e))?;
     let ip = std::env::var("ARSA_IP_ADDR")
         .ok()
         .and_then(|s| s.parse::<IpAddr>().ok())
@@ -184,6 +199,12 @@ async fn main() -> anyhow::Result<()> {
         .routes(routes!(get_crash_log))
         .routes(routes!(delete_log))
         .routes(routes!(get_player_log))
+        .routes(routes!(get_live_players))
+        .routes(routes!(post_rcon_command))
+        .routes(routes!(get_rcon_players))
+        .routes(routes!(post_rcon_kick))
+        .routes(routes!(post_rcon_ban))
+        .routes(routes!(post_rcon_unban))
         .routes(routes!(get_stats))
         .routes(routes!(get_size_method))
         .routes(routes!(get_profile_files))
@@ -238,6 +259,9 @@ async fn main() -> anyhow::Result<()> {
         watchers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
         sessions: tokio::sync::RwLock::new(HashMap::new()),
         oauth_states: RwLock::new(HashMap::new()),
+        pollers: RwLock::new(HashMap::new()),
+        live: RwLock::new(HashMap::new()),
+        rcon: RwLock::new(HashMap::new()),
     });
 
     update_container_status(&app_state)
@@ -342,8 +366,11 @@ fn watch_containers(state: &Arc<AppState>) -> (JoinHandle<()>, CancellationToken
                         && let Ok(id) = Uuid::parse_str(name.trim_start_matches('/'))
                     {
                         if action == "start" {
-                            let _ = update_is_running_by_id(&state, &id, true).await;
+                            if update_is_running_by_id(&state, &id, true).await.is_ok() {
+                                server_started(&state, id).await;
+                            }
                         } else if action == "die" {
+                            server_stopped(&state, id).await;
                             let _ = update_is_running_by_id(&state, &id, false).await;
                         }
                     }
@@ -452,6 +479,17 @@ async fn send_close_message(
         .await;
 }
 
+/// Starts talking to a server whose container started.
+async fn server_started(state: &Arc<AppState>, id: Uuid) {
+    server_query::start_poller(state, id).await;
+    rcon::start_session(state, id).await;
+}
+
+async fn server_stopped(state: &Arc<AppState>, id: Uuid) {
+    rcon::stop_session(state, id).await;
+    server_query::stop_poller(state, id).await;
+}
+
 async fn update_container_status(state: &Arc<AppState>) -> Result<(), ArsaError> {
     let mut filters = HashMap::new();
     filters.insert("label", vec!["de.grad.arsa.version"]);
@@ -474,7 +512,13 @@ async fn update_container_status(state: &Arc<AppState>) -> Result<(), ArsaError>
         {
             let is_running = status == ContainerSummaryStateEnum::RUNNING
                 || status == ContainerSummaryStateEnum::RESTARTING;
-            let _ = update_is_running_by_id(state, &id, is_running).await;
+            if update_is_running_by_id(state, &id, is_running)
+                .await
+                .is_ok()
+                && is_running
+            {
+                server_started(state, id).await;
+            }
         }
     }
 

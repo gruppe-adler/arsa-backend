@@ -22,7 +22,8 @@ pub enum LogAction {
     ServerLogDeleted,
     #[sea_orm(num_value = 6)]
     ImagePullStarted,
-    // 7 is RconCommand in gruppe-adler/arsa-backend#61
+    #[sea_orm(num_value = 7)]
+    RconCommand,
     #[sea_orm(num_value = 8)]
     ImagePullFinished,
     #[sea_orm(num_value = 9)]
@@ -46,6 +47,9 @@ pub struct Model {
     pub actor: BelongsTo<Option<super::user::Entity>>,
 
     pub timestamp: chrono::DateTime<Utc>,
+
+    /// More about the action, such as the RCON command that was sent
+    pub detail: Option<String>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

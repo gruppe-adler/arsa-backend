@@ -19,6 +19,10 @@ pub struct AppConfig {
     pub ars_container: String,
     /// `uid:gid` the Arma Reforger server containers run as. Must own the server and repo directories.
     pub ars_user: String,
+    /// Docker network the server containers join. The backend has to be on it too, to query them.
+    pub server_network: String,
+    /// Publish the RCON port on the host. Off by default, only the backend needs to reach it.
+    pub publish_rcon: bool,
 }
 
 static CONFIG: OnceLock<AppConfig> = OnceLock::new();
@@ -55,6 +59,11 @@ impl AppConfig {
             ars_container: std::env::var("ARSA_ARS_CONTAINER")
                 .unwrap_or("ghcr.io/gruppe-adler/ars-image".to_string()),
             ars_user: std::env::var("ARSA_ARS_USER").unwrap_or("1000:1000".to_string()),
+            server_network: std::env::var("ARSA_SERVER_NETWORK")
+                .unwrap_or("arsa-servers".to_string()),
+            publish_rcon: std::env::var("ARSA_PUBLISH_RCON")
+                .map(|v| v.parse().unwrap_or(false))
+                .unwrap_or(false),
         }
     }
 
@@ -62,6 +71,16 @@ impl AppConfig {
     pub fn init() {
         let config = AppConfig::from_env();
         CONFIG.set(config).expect("AppConfig already initialized");
+    }
+
+    /// Sets up the config for tests. Later calls keep the first config.
+    #[cfg(test)]
+    pub fn init_for_tests(access_role: &str, admin_role: &str) {
+        CONFIG.get_or_init(|| AppConfig {
+            access_role: access_role.to_string(),
+            admin_role: admin_role.to_string(),
+            ..AppConfig::from_env()
+        });
     }
 
     /// Access from anywhere in the codebase.

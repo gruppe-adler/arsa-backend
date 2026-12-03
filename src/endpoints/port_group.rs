@@ -478,55 +478,7 @@ pub async fn delete_port_group(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::server::ArsStatus;
-    use sea_orm::Database;
-    use std::collections::HashMap;
-    use tokio::sync::{Mutex, RwLock, broadcast};
-
-    async fn state() -> Arc<AppState> {
-        let db = Database::connect("sqlite::memory:").await.unwrap();
-        db.get_schema_registry(module_path!().split("::").next().unwrap())
-            .sync(&db)
-            .await
-            .unwrap();
-        Arc::new(AppState {
-            ip: "127.0.0.1".parse().unwrap(),
-            db,
-            status: Mutex::new(ArsStatus::Available),
-            channel: broadcast::channel(4).0,
-            docker: bollard::Docker::connect_with_defaults().unwrap(),
-            watchers: RwLock::new(HashMap::new()),
-            oauth_states: RwLock::new(HashMap::new()),
-            sessions: RwLock::new(HashMap::new()),
-        })
-    }
-
-    async fn add_server(
-        state: &Arc<AppState>,
-        name: &str,
-        game_port: u16,
-        is_running: bool,
-    ) -> models::server::Model {
-        let seed: models::defaults::Model =
-            serde_json::from_str(include_str!("defaults_seed.json")).unwrap();
-        let mut config = seed.config;
-        config.bind_port = game_port;
-        config.public_port = game_port;
-        config.rcon.port = game_port + 1;
-        config.a2s.port = game_port + 2;
-        models::server::ActiveModel {
-            uuid: Set(Uuid::new_v4()),
-            name: Set(name.to_string()),
-            is_running: Set(is_running),
-            branch: Set(seed.branch),
-            player_count: Set(0),
-            config: Set(config),
-            startup_parameters_wrapper: Set(seed.startup_parameters_wrapper),
-        }
-        .insert(&state.db)
-        .await
-        .unwrap()
-    }
+    use crate::test_support::{add_server, state};
 
     async fn add_group(
         state: &Arc<AppState>,

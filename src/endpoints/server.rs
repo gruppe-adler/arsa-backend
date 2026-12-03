@@ -46,6 +46,7 @@ use crate::{
         require_allowed_ports, server_ports,
     },
     models::{self, log::LogAction, player, requests::*, responses::*},
+    server_query::LiveStatus,
     shared::{
         AppJson,
         ArsaError::{self, BadRequest},
@@ -508,6 +509,28 @@ pub async fn get_player_log(
     let players = models::player::Entity::find().all(&state.db).await?;
 
     Ok(AppJson(players.into_iter().map(|x| x.into()).collect()))
+}
+
+#[utoipa::path(
+    get,
+    tag = "server",
+    path = "/{id}/players",
+    params(IdParams),
+    responses(
+        (status = OK, description = "What the server last reported over A2S. Null while it's stopped or hasn't answered yet.", body = Option<LiveStatus>),
+        (status = NOT_FOUND, description = "Server was not found", body = ErrorResponse)
+    )
+)]
+pub async fn get_live_players(
+    State(state): State<Arc<AppState>>,
+    Path(IdParams { id }): Path<IdParams>,
+) -> Result<AppJson<Option<LiveStatus>>, ArsaError> {
+    models::server::Entity::find_by_id(id)
+        .one(&state.db)
+        .await?
+        .ok_or(ArsaError::NotFound)?;
+
+    Ok(AppJson(state.live.read().await.get(&id).cloned()))
 }
 
 fn calculate_cpu_percentage(stats: &ContainerStatsResponse) -> f64 {
@@ -1033,7 +1056,10 @@ pub async fn start_server(
             .exec(&state.db)
             .await?;
 
-        if let Some(player_count) = current_player_count {
+        // The A2S poller knows the count better once the server answers it.
+        if let Some(player_count) = current_player_count
+            && !state.live.read().await.contains_key(uuid)
+        {
             server_update_player_count(uuid, state, player_count).await?;
         }
 
@@ -1749,7 +1775,7 @@ pub async fn create_server_container(
     server: &models::server::Model,
 ) -> Result<(), ArsaError> {
     let container_name = uuid.to_string();
-    let network = "bridge".to_string();
+    let network = AppConfig::get().server_network.clone();
 
     let config = &server.config;
     let bind_port = config.bind_port.to_string();
@@ -1760,7 +1786,7 @@ pub async fn create_server_container(
 
     fs::write(
         get_config_json_path(&uuid).await?,
-        serde_json::to_string(&config).unwrap(),
+        serde_json::to_string(&container_config(config)).unwrap(),
     )
     .await?;
 
@@ -1782,13 +1808,16 @@ pub async fn create_server_container(
             host_port: Some(a2s_port),
         }]),
     );
-    port_bindings.insert(
-        rcon_port_udp.clone(),
-        Some(vec![PortBinding {
-            host_ip: Some("0.0.0.0".to_string()),
-            host_port: Some(rcon_port),
-        }]),
-    );
+    // The backend reaches RCON over the server network, so the host only needs it for outside tools.
+    if AppConfig::get().publish_rcon {
+        port_bindings.insert(
+            rcon_port_udp.clone(),
+            Some(vec![PortBinding {
+                host_ip: Some("0.0.0.0".to_string()),
+                host_port: Some(rcon_port),
+            }]),
+        );
+    }
 
     let config = AppConfig::get();
 
@@ -1836,7 +1865,7 @@ pub async fn create_server_container(
     let host_config = harden_ars_host_config(HostConfig {
         mounts: Some(mounts),
         port_bindings: Some(port_bindings),
-        network_mode: Some("bridge".to_string()),
+        network_mode: Some(network.clone()),
         ..Default::default()
     });
 
@@ -1889,6 +1918,14 @@ pub async fn create_server_container(
     Ok(())
 }
 
+/// The config the server container gets. RCON always runs with `admin` permission: ARSA is the
+/// only RCON client and decides itself which of its users may run which command.
+fn container_config(config: &models::server::ServerConfig) -> models::server::ServerConfig {
+    let mut config = config.clone();
+    config.rcon.permission = "admin".to_string();
+    config
+}
+
 async fn create_dirs(uuid: Uuid) -> Result<(), ArsaError> {
     fs::create_dir_all(get_config_path(&uuid).await?).await?;
     fs::create_dir_all(get_profiles_path(&uuid).await?).await?;
@@ -1897,7 +1934,22 @@ async fn create_dirs(uuid: Uuid) -> Result<(), ArsaError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{complete_utf8_len, port_in_use_error, read_log_from_offset};
+    use super::{complete_utf8_len, container_config, port_in_use_error, read_log_from_offset};
+
+    #[test]
+    fn container_runs_rcon_as_admin() {
+        let seed: crate::models::defaults::Model =
+            serde_json::from_str(include_str!("defaults_seed.json")).unwrap();
+        let mut config = seed.config;
+        config.rcon.permission = "monitor".to_string();
+
+        let written = container_config(&config);
+
+        assert_eq!(written.rcon.permission, "admin");
+        assert_eq!(written.rcon.password, config.rcon.password);
+        // The stored config stays as it was.
+        assert_eq!(config.rcon.permission, "monitor");
+    }
 
     #[tokio::test]
     async fn reads_log_incrementally() {
