@@ -73,6 +73,16 @@ impl AppConfig {
         CONFIG.set(config).expect("AppConfig already initialized");
     }
 
+    /// Sets up the config for tests. Later calls keep the first config.
+    #[cfg(test)]
+    pub fn init_for_tests(access_role: &str, admin_role: &str) {
+        CONFIG.get_or_init(|| AppConfig {
+            access_role: access_role.to_string(),
+            admin_role: admin_role.to_string(),
+            ..AppConfig::from_env()
+        });
+    }
+
     /// Access from anywhere in the codebase.
     pub fn get() -> &'static AppConfig {
         CONFIG

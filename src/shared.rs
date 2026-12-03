@@ -101,12 +101,23 @@ pub async fn log_action(
     target: Option<Uuid>,
     actor: Option<String>,
 ) -> Result<(), ArsaError> {
+    log_action_with_detail(state, action, target, actor, None).await
+}
+
+pub async fn log_action_with_detail(
+    state: &Arc<AppState>,
+    action: LogAction,
+    target: Option<Uuid>,
+    actor: Option<String>,
+    detail: Option<String>,
+) -> Result<(), ArsaError> {
     let log = models::log::ActiveModel {
         id: Set(Uuid::new_v4()),
         action: Set(action),
         target: Set(target),
         actor_id: Set(actor.clone()),
         timestamp: Set(Utc::now()),
+        detail: Set(detail),
     };
 
     let log = log.insert(&state.db).await?;
@@ -123,6 +134,7 @@ pub async fn log_action(
         actor: user.map_or(actor_id.clone(), |u| u.name),
         actor_id,
         timestamp: log.timestamp,
+        detail: log.detail,
     };
 
     send_message(state, &ServerStatusUpdates::LogUpdate { log: log_response })?;
@@ -168,6 +180,10 @@ pub enum ArsaError {
     /// 400 with a message for the user
     BadRequestMessage(String),
     Unauthorized,
+    /// 403 with a message: signed in, but the role doesn't allow it
+    Forbidden(String),
+    /// 503 with a message: a game server can't be reached right now
+    ServiceUnavailable(String),
     UnknownError(String),
     IOError(std::io::Error),
     FSExtra(fs_extra::error::Error),
@@ -187,6 +203,10 @@ impl IntoResponse for ArsaError {
             }
             ArsaError::BadRequestMessage(message) => {
                 (StatusCode::BAD_REQUEST, message.clone(), Some(self))
+            }
+            ArsaError::Forbidden(message) => (StatusCode::FORBIDDEN, message.clone(), Some(self)),
+            ArsaError::ServiceUnavailable(message) => {
+                (StatusCode::SERVICE_UNAVAILABLE, message.clone(), Some(self))
             }
             ArsaError::JsonRejection(rejection) => {
                 (rejection.status(), rejection.body_text(), None)
