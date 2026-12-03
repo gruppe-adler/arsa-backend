@@ -46,6 +46,7 @@ use crate::{
         require_allowed_ports, server_ports,
     },
     models::{self, log::LogAction, player, requests::*, responses::*},
+    server_query::LiveStatus,
     shared::{
         AppJson,
         ArsaError::{self, BadRequest},
@@ -508,6 +509,28 @@ pub async fn get_player_log(
     let players = models::player::Entity::find().all(&state.db).await?;
 
     Ok(AppJson(players.into_iter().map(|x| x.into()).collect()))
+}
+
+#[utoipa::path(
+    get,
+    tag = "server",
+    path = "/{id}/players",
+    params(IdParams),
+    responses(
+        (status = OK, description = "What the server last reported over A2S. Null while it's stopped or hasn't answered yet.", body = Option<LiveStatus>),
+        (status = NOT_FOUND, description = "Server was not found", body = ErrorResponse)
+    )
+)]
+pub async fn get_live_players(
+    State(state): State<Arc<AppState>>,
+    Path(IdParams { id }): Path<IdParams>,
+) -> Result<AppJson<Option<LiveStatus>>, ArsaError> {
+    models::server::Entity::find_by_id(id)
+        .one(&state.db)
+        .await?
+        .ok_or(ArsaError::NotFound)?;
+
+    Ok(AppJson(state.live.read().await.get(&id).cloned()))
 }
 
 fn calculate_cpu_percentage(stats: &ContainerStatsResponse) -> f64 {
@@ -1033,7 +1056,10 @@ pub async fn start_server(
             .exec(&state.db)
             .await?;
 
-        if let Some(player_count) = current_player_count {
+        // The A2S poller knows the count better once the server answers it.
+        if let Some(player_count) = current_player_count
+            && !state.live.read().await.contains_key(uuid)
+        {
             server_update_player_count(uuid, state, player_count).await?;
         }
 
