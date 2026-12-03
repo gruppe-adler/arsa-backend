@@ -3,14 +3,24 @@
 //! The server's RCON runs with `admin` permission and ARSA is its only client, so ARSA decides
 //! who may do what: users with the admin role can run any command, everyone else only read-only
 //! ones. Every command sent through here is written to the action log.
+//!
+//! Reforger's ban list only holds identity id and name, so ARSA keeps its own record of the bans
+//! it makes (see [`models::ban`]) and adds reason, duration and admin to the list's entries.
 
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use axum::{
     Extension,
     extract::{Path, State},
 };
-use sea_orm::EntityTrait;
+use chrono::{DateTime, Utc};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
+    sea_query::Expr,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -29,6 +39,8 @@ const MAX_COMMAND_LEN: usize = 512;
 const MAX_REASON_LEN: usize = 200;
 /// Commands users without the admin role may run
 const READ_ONLY_COMMANDS: [&str; 2] = ["#players", "players"];
+/// The most pages of `#ban list` that are read. Each page takes the server about 350 ms.
+const MAX_BAN_LIST_PAGES: usize = 50;
 
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -75,6 +87,31 @@ pub struct RconPlayer {
     pub player_id: String,
     pub uid: String,
     pub name: String,
+}
+
+/// An entry of the server's ban list
+#[derive(Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BanEntry {
+    pub identity_id: String,
+    /// The name the server lists the ban under
+    pub name: String,
+    /// What ARSA knows about the ban. Empty for bans made outside ARSA (in game, or by another tool).
+    pub record: Option<BanRecord>,
+}
+
+/// ARSA's record of a ban it made
+#[derive(Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BanRecord {
+    pub reason: Option<String>,
+    /// How long the ban lasts, 0 for good
+    pub duration_secs: u64,
+    pub banned_at: DateTime<Utc>,
+    /// When the ban ends. Empty for permanent bans.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// The name of the user who made the ban
+    pub banned_by: Option<String>,
 }
 
 #[utoipa::path(
@@ -181,9 +218,33 @@ pub async fn post_rcon_ban(
             "The reason must be a single line of at most {MAX_REASON_LEN} characters"
         )));
     }
+    let duration_secs = i64::try_from(request.duration_secs)
+        .map_err(|_| ArsaError::BadRequestMessage("The ban is too long".to_string()))?;
+
+    // `#ban create` takes the player's number, which says nothing once they are gone. Banning
+    // kicks them, so find out who they are first.
+    let client = connected_client(&state, id).await?;
+    let players = parse_players(&client.command("#players").await.map_err(unavailable)?);
+    let (identity_id, name) = identify(&state, &players, player_id).await?;
 
     let command = format!("#ban create {player_id} {} {reason}", request.duration_secs);
-    let output = run(&state, id, &claims, command.trim_end()).await?;
+    let output = run_on(&state, &client, id, &claims, command.trim_end()).await?;
+
+    if was_banned(&output) {
+        let record = record_ban(
+            &state,
+            id,
+            &claims,
+            identity_id,
+            name,
+            (!reason.is_empty()).then(|| reason.to_string()),
+            duration_secs,
+        )
+        .await;
+        if let Err(err) = record {
+            eprintln!("Could not record the ban on server {id}: {err:?}");
+        }
+    }
     Ok(AppJson(RconCommandResponse { output }))
 }
 
@@ -211,7 +272,293 @@ pub async fn post_rcon_unban(
     let identity_id = validate_player_id(&request.identity_id)?;
 
     let output = run(&state, id, &claims, &format!("#ban remove {identity_id}")).await?;
+
+    if output.to_ascii_lowercase().contains("removed") {
+        let removed = end_records(&state, id, identity_id, Some(claims.get_user())).await;
+        if let Err(err) = removed {
+            eprintln!("Could not mark the ban on server {id} lifted: {err:?}");
+        }
+    }
     Ok(AppJson(RconCommandResponse { output }))
+}
+
+#[utoipa::path(
+    get,
+    tag = "rcon",
+    path = "/{id}/rcon/bans",
+    params(IdParams),
+    responses(
+        (status = OK, description = "Every ban on the server, with ARSA's record of it where there is one", body = Vec<BanEntry>),
+        (status = FORBIDDEN, description = "Only admins can see the ban list", body = ErrorResponse),
+        (status = NOT_FOUND, description = "Server was not found", body = ErrorResponse),
+        (status = SERVICE_UNAVAILABLE, description = "RCON isn't connected, didn't answer or answered something unexpected", body = ErrorResponse)
+    )
+)]
+pub async fn get_rcon_bans(
+    State(state): State<Arc<AppState>>,
+    Path(IdParams { id }): Path<IdParams>,
+    Extension(claims): Extension<Claims>,
+) -> Result<AppJson<Vec<BanEntry>>, ArsaError> {
+    require_admin(&claims, "Only admins can see the ban list")?;
+    let client = connected_client(&state, id).await?;
+    let list = read_ban_list(&client).await?;
+
+    let records = models::ban::Entity::find()
+        .filter(models::ban::Column::ServerId.eq(id))
+        .filter(models::ban::Column::RemovedAt.is_null())
+        .order_by_asc(models::ban::Column::BannedAt)
+        .all(&state.db)
+        .await?;
+
+    // A ban that is no longer listed expired or was lifted outside ARSA. Only a list that was
+    // read in full says so.
+    if list.complete {
+        let listed: HashSet<&str> = list
+            .entries
+            .iter()
+            .map(|e| e.identity_id.as_str())
+            .collect();
+        for record in records
+            .iter()
+            .filter(|r| !listed.contains(r.identity_id.as_str()))
+        {
+            let mut record: models::ban::ActiveModel = record.clone().into();
+            record.removed_at = Set(Some(Utc::now()));
+            record.update(&state.db).await?;
+        }
+    }
+
+    let admin_ids: HashSet<String> = records.iter().filter_map(|r| r.banned_by.clone()).collect();
+    let admins: HashMap<String, String> = models::user::Entity::find()
+        .filter(models::user::Column::Id.is_in(admin_ids))
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(|u| (u.id, u.name))
+        .collect();
+
+    // Ordered by time, so the latest record of an identity wins
+    let records: HashMap<&str, &models::ban::Model> = records
+        .iter()
+        .map(|r| (r.identity_id.as_str(), r))
+        .collect();
+
+    let entries = list
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let record = records.get(entry.identity_id.as_str()).map(|r| BanRecord {
+                reason: r.reason.clone(),
+                duration_secs: r.duration_secs.max(0) as u64,
+                banned_at: r.banned_at,
+                expires_at: r.expires_at(),
+                banned_by: r
+                    .banned_by
+                    .as_ref()
+                    .map(|user| admins.get(user).unwrap_or(user).clone()),
+            });
+            BanEntry {
+                identity_id: entry.identity_id,
+                name: entry.name,
+                record,
+            }
+        })
+        .collect();
+    Ok(AppJson(entries))
+}
+
+/// The identity id and name of the player to ban. `player_id` is a number from `#players`, or
+/// already an identity id.
+async fn identify(
+    state: &Arc<AppState>,
+    players: &[RconPlayer],
+    player_id: &str,
+) -> Result<(String, String), ArsaError> {
+    if player_id.chars().all(|c| c.is_ascii_digit()) {
+        return players
+            .iter()
+            .find(|p| p.player_id == player_id)
+            .map(|p| (p.uid.clone(), p.name.clone()))
+            .ok_or_else(|| {
+                ArsaError::BadRequestMessage(format!(
+                    "There is no player {player_id} on the server"
+                ))
+            });
+    }
+
+    if let Some(player) = players
+        .iter()
+        .find(|p| p.uid.eq_ignore_ascii_case(player_id))
+    {
+        return Ok((player.uid.clone(), player.name.clone()));
+    }
+    // Not online: the name they had when ARSA last saw them, if it did
+    let known = match Uuid::parse_str(player_id) {
+        Ok(uuid) => models::player::Entity::find_by_id(uuid)
+            .one(&state.db)
+            .await?
+            .map(|p| p.name),
+        Err(_) => None,
+    };
+    Ok((player_id.to_string(), known.unwrap_or_default()))
+}
+
+/// Reforger answers a ban with `Player '<name>' banned!`
+fn was_banned(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.trim().to_ascii_lowercase().ends_with("banned!"))
+}
+
+async fn record_ban(
+    state: &Arc<AppState>,
+    server_id: Uuid,
+    claims: &Claims,
+    identity_id: String,
+    name: String,
+    reason: Option<String>,
+    duration_secs: i64,
+) -> Result<(), ArsaError> {
+    // A new ban replaces the one before
+    end_records(state, server_id, &identity_id, Some(claims.get_user())).await?;
+    models::ban::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        server_id: Set(server_id),
+        identity_id: Set(identity_id),
+        name: Set(name),
+        reason: Set(reason),
+        duration_secs: Set(duration_secs),
+        banned_at: Set(Utc::now()),
+        banned_by: Set(Some(claims.get_user())),
+        removed_at: Set(None),
+        removed_by: Set(None),
+    }
+    .insert(&state.db)
+    .await?;
+    Ok(())
+}
+
+/// Marks the server's current records of a player's bans as removed.
+async fn end_records(
+    state: &Arc<AppState>,
+    server_id: Uuid,
+    identity_id: &str,
+    removed_by: Option<String>,
+) -> Result<(), ArsaError> {
+    models::ban::Entity::update_many()
+        .col_expr(models::ban::Column::RemovedAt, Expr::value(Utc::now()))
+        .col_expr(models::ban::Column::RemovedBy, Expr::value(removed_by))
+        .filter(models::ban::Column::ServerId.eq(server_id))
+        .filter(models::ban::Column::IdentityId.eq(identity_id))
+        .filter(models::ban::Column::RemovedAt.is_null())
+        .exec(&state.db)
+        .await?;
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ListedBan {
+    identity_id: String,
+    name: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BanListPage {
+    total: usize,
+    page: usize,
+    pages: usize,
+    entries: Vec<ListedBan>,
+}
+
+#[derive(Debug)]
+struct BanList {
+    entries: Vec<ListedBan>,
+    /// Every page was read and the entries add up to the total the server named
+    complete: bool,
+}
+
+/// Reads every page of `#ban list`.
+async fn read_ban_list(client: &RconClient) -> Result<BanList, ArsaError> {
+    let first = ban_list_page(client, "#ban list").await?;
+    let BanListPage {
+        total,
+        pages,
+        mut entries,
+        ..
+    } = first;
+
+    let mut complete = pages <= MAX_BAN_LIST_PAGES;
+    for page in 2..=pages.min(MAX_BAN_LIST_PAGES) {
+        let next = ban_list_page(client, &format!("#ban list {page}")).await?;
+        if next.page != page {
+            complete = false;
+            break;
+        }
+        entries.extend(next.entries);
+    }
+
+    let mut seen = HashSet::new();
+    entries.retain(|e| seen.insert(e.identity_id.clone()));
+    complete &= entries.len() == total;
+    Ok(BanList { entries, complete })
+}
+
+async fn ban_list_page(client: &RconClient, command: &str) -> Result<BanListPage, ArsaError> {
+    let output = client.command(command).await.map_err(unavailable)?;
+    parse_ban_list(&output).ok_or_else(|| {
+        ArsaError::ServiceUnavailable(format!(
+            "RCON: unexpected answer to {command}: {}",
+            output.trim()
+        ))
+    })
+}
+
+/// Reads a page of `#ban list`:
+///
+/// ```text
+/// Total bans: 1 | Page: 1/1
+/// - Identity Id | Banned name
+/// - b2276213-36cd-4e24-8c75-ccd0f1753019 | Willard
+/// ```
+///
+/// or `Server has no bans to list.`
+fn parse_ban_list(output: &str) -> Option<BanListPage> {
+    lazy_static::lazy_static! {
+        static ref HEADER: regex::Regex =
+            regex::Regex::new(r"Total bans:\s*(\d+)\s*\|\s*Page:\s*(\d+)\s*/\s*(\d+)").unwrap();
+    }
+
+    if output.contains("has no bans") {
+        return Some(BanListPage {
+            total: 0,
+            page: 1,
+            pages: 0,
+            entries: Vec::new(),
+        });
+    }
+
+    let header = HEADER.captures(output)?;
+    let number = |i: usize| header[i].parse::<usize>().ok();
+    let entries = output
+        .lines()
+        .filter_map(|line| {
+            // Identity ids have no `|`, names may
+            let (identity_id, name) = line.trim().strip_prefix('-')?.split_once('|')?;
+            let identity_id = identity_id.trim();
+            (!identity_id.is_empty() && !identity_id.eq_ignore_ascii_case("Identity Id")).then(
+                || ListedBan {
+                    identity_id: identity_id.to_string(),
+                    name: name.trim().to_string(),
+                },
+            )
+        })
+        .collect();
+    Some(BanListPage {
+        total: number(1)?,
+        page: number(2)?,
+        pages: number(3)?,
+        entries,
+    })
 }
 
 fn require_admin(claims: &Claims, message: &str) -> Result<(), ArsaError> {
@@ -246,6 +593,16 @@ async fn run(
     command: &str,
 ) -> Result<String, ArsaError> {
     let client = connected_client(state, id).await?;
+    run_on(state, &client, id, claims, command).await
+}
+
+async fn run_on(
+    state: &Arc<AppState>,
+    client: &RconClient,
+    id: Uuid,
+    claims: &Claims,
+    command: &str,
+) -> Result<String, ArsaError> {
     let _ = log_action_with_detail(
         state,
         LogAction::RconCommand,
@@ -325,20 +682,24 @@ fn parse_players(output: &str) -> Vec<RconPlayer> {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, sync::Arc};
+    use std::{
+        net::SocketAddr,
+        sync::{Arc, Mutex},
+    };
 
     use axum::{
         Extension,
         extract::{Path, State},
     };
-    use sea_orm::EntityTrait;
+    use chrono::Utc;
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
     use tokio::{net::UdpSocket, sync::mpsc};
     use uuid::Uuid;
 
     use super::{
-        BanRequest, KickRequest, RconCommandRequest, RconPlayer, UnbanRequest, is_read_only,
-        parse_players, post_rcon_ban, post_rcon_command, post_rcon_kick, post_rcon_unban,
-        validate_command,
+        BanEntry, BanListPage, BanRequest, KickRequest, ListedBan, RconCommandRequest, RconPlayer,
+        UnbanRequest, get_rcon_bans, is_read_only, parse_ban_list, parse_players, post_rcon_ban,
+        post_rcon_command, post_rcon_kick, post_rcon_unban, validate_command,
     };
     use crate::{
         AppState,
@@ -428,8 +789,23 @@ mod tests {
         .map(|AppJson(r)| r.output)
     }
 
-    /// An RCON server that accepts any password and answers every command with `ran <command>`.
-    async fn echo_server() -> SocketAddr {
+    async fn bans(
+        state: &Arc<AppState>,
+        id: Uuid,
+        roles: &[&str],
+    ) -> Result<Vec<BanEntry>, ArsaError> {
+        get_rcon_bans(
+            State(state.clone()),
+            Path(IdParams { id }),
+            Extension(claims(roles)),
+        )
+        .await
+        .map(|AppJson(r)| r)
+    }
+
+    /// An RCON server that accepts any password and answers each command with what `answer`
+    /// returns for it.
+    async fn scripted_server(answer: impl Fn(&str) -> String + Send + 'static) -> SocketAddr {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         tokio::spawn(async move {
@@ -441,8 +817,8 @@ mod tests {
                     0x01 => {
                         let mut p = vec![buf[8]];
                         if n > 9 {
-                            p.extend_from_slice(b"ran ");
-                            p.extend_from_slice(&buf[9..n]);
+                            let command = String::from_utf8_lossy(&buf[9..n]);
+                            p.extend_from_slice(answer(&command).as_bytes());
                         }
                         server_packet(0x01, &p)
                     }
@@ -452,6 +828,123 @@ mod tests {
             }
         });
         addr
+    }
+
+    /// An RCON server that answers every command with `ran <command>`.
+    async fn echo_server() -> SocketAddr {
+        scripted_server(|command| format!("ran {command}")).await
+    }
+
+    const ALPHA: &str = "4b6a8f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b";
+    const BRAVO: &str = "9f8e7d6c-5b4a-4321-8fed-cba987654321";
+
+    /// Plays a Reforger server: answers `#players`, `#ban create`, `#ban remove` and `#ban list`
+    /// the way Reforger 1.9 does, with `page_size` bans per page.
+    #[derive(Default)]
+    struct FakeReforger {
+        players: Vec<(String, String, String)>,
+        bans: Vec<(String, String)>,
+        page_size: usize,
+        commands: Vec<String>,
+    }
+
+    impl FakeReforger {
+        fn answer(&mut self, command: &str) -> String {
+            self.commands.push(command.to_string());
+            let args: Vec<&str> = command.split_whitespace().collect();
+            match args.as_slice() {
+                ["#players"] => {
+                    let mut out =
+                        "Players on server: [Player#] ; [Player UID] ; [Player Name]".to_string();
+                    for (number, uid, name) in &self.players {
+                        out.push_str(&format!("\n{number} ; {uid} ; {name}"));
+                    }
+                    out
+                }
+                ["#ban", "create", who, ..] => {
+                    let player = self
+                        .players
+                        .iter()
+                        .position(|(number, uid, _)| number == who || uid == who);
+                    match player {
+                        Some(i) => {
+                            let (_, uid, name) = self.players.remove(i);
+                            self.bans.retain(|(id, _)| *id != uid);
+                            self.bans.push((uid, name.clone()));
+                            format!("Player '{name}' banned!")
+                        }
+                        // An identity id bans players who aren't on the server
+                        None if who.contains('-') => {
+                            self.bans.retain(|(id, _)| id != who);
+                            self.bans.push((who.to_string(), who.to_string()));
+                            format!("Player '{who}' banned!")
+                        }
+                        None => "Player not found".to_string(),
+                    }
+                }
+                ["#ban", "remove", id] => {
+                    self.bans.retain(|(uid, _)| uid != id);
+                    "Ban removed!".to_string()
+                }
+                ["#ban", "list", rest @ ..] => {
+                    if self.bans.is_empty() {
+                        return "Server has no bans to list.".to_string();
+                    }
+                    let page: usize = rest.first().map_or(1, |p| p.parse().unwrap());
+                    let pages = self.bans.len().div_ceil(self.page_size);
+                    let mut out = format!(
+                        "Total bans: {} | Page: {page}/{pages}\n- Identity Id | Banned name",
+                        self.bans.len()
+                    );
+                    for (uid, name) in self
+                        .bans
+                        .iter()
+                        .skip((page - 1) * self.page_size)
+                        .take(self.page_size)
+                    {
+                        out.push_str(&format!("\n- {uid} | {name}"));
+                    }
+                    out
+                }
+                _ => format!("ran {command}"),
+            }
+        }
+    }
+
+    async fn connect_fake(
+        state: &Arc<AppState>,
+        id: Uuid,
+        page_size: usize,
+    ) -> Arc<Mutex<FakeReforger>> {
+        let fake = Arc::new(Mutex::new(FakeReforger {
+            players: vec![
+                ("1".to_string(), ALPHA.to_string(), "Alpha".to_string()),
+                (
+                    "2".to_string(),
+                    BRAVO.to_string(),
+                    "Bravo | the second".to_string(),
+                ),
+            ],
+            page_size,
+            ..Default::default()
+        }));
+        let server_fake = fake.clone();
+        let addr =
+            scripted_server(move |command| server_fake.lock().unwrap().answer(command)).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = RconClient::connect(addr, "pw", Timing::default(), tx)
+            .await
+            .unwrap();
+        state
+            .rcon
+            .write()
+            .await
+            .insert(id, RconSession::with_client(client));
+        fake
+    }
+
+    async fn ban_records(state: &Arc<AppState>) -> Vec<models::ban::Model> {
+        models::ban::Entity::find().all(&state.db).await.unwrap()
     }
 
     async fn connect_session(state: &Arc<AppState>, id: Uuid) {
@@ -488,23 +981,32 @@ mod tests {
         let state = state().await;
         add_user(&state).await;
         let server = add_server(&state, "A", 2001, true).await;
-        connect_session(&state, server.uuid).await;
-        let uid = "4b6a8f2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b";
+        let fake = connect_fake(&state, server.uuid, 10).await;
 
         let output = ban(
             &state,
             server.uuid,
             &[ADMIN_ROLE],
-            "3",
+            "1",
             3600,
             Some(" team killing "),
         )
         .await;
-        assert_eq!(output.unwrap(), "ran #ban create 3 3600 team killing");
-        let output = ban(&state, server.uuid, &[ADMIN_ROLE], uid, 0, None).await;
-        assert_eq!(output.unwrap(), format!("ran #ban create {uid} 0"));
-        let output = unban(&state, server.uuid, &[ADMIN_ROLE], uid).await;
-        assert_eq!(output.unwrap(), format!("ran #ban remove {uid}"));
+        assert_eq!(output.unwrap(), "Player 'Alpha' banned!");
+        let output = ban(&state, server.uuid, &[ADMIN_ROLE], BRAVO, 0, None).await;
+        assert_eq!(output.unwrap(), "Player 'Bravo | the second' banned!");
+        let output = unban(&state, server.uuid, &[ADMIN_ROLE], BRAVO).await;
+        assert_eq!(output.unwrap(), "Ban removed!");
+        assert_eq!(
+            fake.lock().unwrap().commands,
+            [
+                "#players".to_string(),
+                "#ban create 1 3600 team killing".to_string(),
+                "#players".to_string(),
+                format!("#ban create {BRAVO} 0"),
+                format!("#ban remove {BRAVO}"),
+            ]
+        );
 
         let result = ban(&state, server.uuid, &[ADMIN_ROLE], "3 0", 0, None).await;
         assert!(
@@ -537,6 +1039,236 @@ mod tests {
             matches!(result, Err(ArsaError::BadRequestMessage(_))),
             "{result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn bans_are_recorded_and_shown_in_the_ban_list() {
+        init_config();
+        let state = state().await;
+        add_user(&state).await;
+        let server = add_server(&state, "A", 2001, true).await;
+        let fake = connect_fake(&state, server.uuid, 10).await;
+
+        assert_eq!(bans(&state, server.uuid, &[ADMIN_ROLE]).await.unwrap(), []);
+
+        ban(&state, server.uuid, &[ADMIN_ROLE], "1", 86_400, Some("lol"))
+            .await
+            .unwrap();
+        // Made in game, so ARSA has no record of it
+        fake.lock().unwrap().bans.push((
+            "c0ffee00-0000-4000-8000-000000000000".to_string(),
+            "Charlie".to_string(),
+        ));
+
+        let list = bans(&state, server.uuid, &[ADMIN_ROLE]).await.unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].identity_id, ALPHA);
+        assert_eq!(list[0].name, "Alpha");
+        let record = list[0].record.as_ref().expect("ARSA made this ban");
+        assert_eq!(record.reason.as_deref(), Some("lol"));
+        assert_eq!(record.duration_secs, 86_400);
+        assert_eq!(record.banned_by.as_deref(), Some("Test User"));
+        assert_eq!(
+            record.expires_at,
+            Some(record.banned_at + chrono::TimeDelta::seconds(86_400))
+        );
+        assert!((Utc::now() - record.banned_at).num_seconds() < 5);
+        assert_eq!(list[1].name, "Charlie");
+        assert_eq!(list[1].record, None);
+
+        let records = ban_records(&state).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].server_id, server.uuid);
+        assert_eq!(records[0].identity_id, ALPHA);
+        assert_eq!(records[0].name, "Alpha");
+        assert_eq!(records[0].banned_by.as_deref(), Some("test-user"));
+
+        unban(&state, server.uuid, &[ADMIN_ROLE], ALPHA)
+            .await
+            .unwrap();
+        let records = ban_records(&state).await;
+        assert!(records[0].removed_at.is_some());
+        assert_eq!(records[0].removed_by.as_deref(), Some("test-user"));
+        let list = bans(&state, server.uuid, &[ADMIN_ROLE]).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Charlie");
+    }
+
+    #[tokio::test]
+    async fn a_permanent_ban_by_identity_id_has_no_expiry_and_replaces_the_one_before() {
+        init_config();
+        let state = state().await;
+        add_user(&state).await;
+        let server = add_server(&state, "A", 2001, true).await;
+        connect_fake(&state, server.uuid, 10).await;
+
+        ban(&state, server.uuid, &[ADMIN_ROLE], "2", 60, Some("first"))
+            .await
+            .unwrap();
+        // Bravo is off the server now, so the new ban goes by identity id
+        ban(&state, server.uuid, &[ADMIN_ROLE], BRAVO, 0, None)
+            .await
+            .unwrap();
+
+        let list = bans(&state, server.uuid, &[ADMIN_ROLE]).await.unwrap();
+        assert_eq!(list.len(), 1);
+        let record = list[0].record.as_ref().unwrap();
+        assert_eq!(record.reason, None);
+        assert_eq!(record.duration_secs, 0);
+        assert_eq!(record.expires_at, None);
+        let records = ban_records(&state).await;
+        assert_eq!(records.len(), 2);
+        assert_eq!(records.iter().filter(|r| r.removed_at.is_none()).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn banning_a_player_who_is_not_on_the_server_sends_nothing() {
+        init_config();
+        let state = state().await;
+        add_user(&state).await;
+        let server = add_server(&state, "A", 2001, true).await;
+        let fake = connect_fake(&state, server.uuid, 10).await;
+
+        let result = ban(&state, server.uuid, &[ADMIN_ROLE], "7", 60, None).await;
+        assert!(
+            matches!(result, Err(ArsaError::BadRequestMessage(_))),
+            "{result:?}"
+        );
+        assert_eq!(fake.lock().unwrap().commands, ["#players"]);
+        assert!(ban_records(&state).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_offline_player_is_banned_under_the_name_arsa_last_saw() {
+        init_config();
+        let state = state().await;
+        add_user(&state).await;
+        let server = add_server(&state, "A", 2001, true).await;
+        connect_fake(&state, server.uuid, 10).await;
+        let delta = "d0d0d0d0-1111-4222-8333-444444444444";
+        models::player::ActiveModel {
+            uuid: Set(delta.parse().unwrap()),
+            name: Set("Delta".to_string()),
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+
+        ban(&state, server.uuid, &[ADMIN_ROLE], delta, 0, Some("away"))
+            .await
+            .unwrap();
+        ban(
+            &state,
+            server.uuid,
+            &[ADMIN_ROLE],
+            "e0e0e0e0-1111-4222-8333-444444444444",
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let records = ban_records(&state).await;
+        let name_of = |id: &str| {
+            records
+                .iter()
+                .find(|r| r.identity_id == id)
+                .unwrap()
+                .name
+                .clone()
+        };
+        assert_eq!(name_of(delta), "Delta");
+        assert_eq!(name_of("e0e0e0e0-1111-4222-8333-444444444444"), "");
+    }
+
+    #[tokio::test]
+    async fn the_ban_list_is_read_page_by_page() {
+        init_config();
+        let state = state().await;
+        add_user(&state).await;
+        let server = add_server(&state, "A", 2001, true).await;
+        let fake = connect_fake(&state, server.uuid, 2).await;
+        {
+            let mut f = fake.lock().unwrap();
+            for i in 0..5 {
+                f.bans.push((
+                    format!("00000000-0000-4000-8000-00000000000{i}"),
+                    format!("P{i}"),
+                ));
+            }
+        }
+
+        let list = bans(&state, server.uuid, &[ADMIN_ROLE]).await.unwrap();
+        let names: Vec<&str> = list.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["P0", "P1", "P2", "P3", "P4"]);
+        assert_eq!(
+            fake.lock().unwrap().commands,
+            ["#ban list", "#ban list 2", "#ban list 3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn records_of_bans_gone_from_the_list_are_ended() {
+        init_config();
+        let state = state().await;
+        add_user(&state).await;
+        let server = add_server(&state, "A", 2001, true).await;
+        let fake = connect_fake(&state, server.uuid, 10).await;
+
+        ban(&state, server.uuid, &[ADMIN_ROLE], "1", 60, None)
+            .await
+            .unwrap();
+        // Expired, or lifted in game
+        fake.lock().unwrap().bans.clear();
+
+        assert_eq!(bans(&state, server.uuid, &[ADMIN_ROLE]).await.unwrap(), []);
+        let records = ban_records(&state).await;
+        assert!(records[0].removed_at.is_some());
+        assert_eq!(records[0].removed_by, None);
+    }
+
+    #[tokio::test]
+    async fn only_admins_see_the_ban_list() {
+        init_config();
+        let state = state().await;
+        let server = add_server(&state, "A", 2001, true).await;
+        let fake = connect_fake(&state, server.uuid, 10).await;
+
+        let result = bans(&state, server.uuid, &[ACCESS_ROLE]).await;
+        assert!(matches!(result, Err(ArsaError::Forbidden(_))), "{result:?}");
+        assert!(fake.lock().unwrap().commands.is_empty());
+    }
+
+    #[test]
+    fn parses_the_ban_list() {
+        let output = "Total bans: 3 | Page: 2/2\n\
+                      - Identity Id | Banned name\n\
+                      - b2276213-36cd-4e24-8c75-ccd0f1753019 | Willard\n\
+                      - 9f8e7d6c-5b4a-4321-8fed-cba987654321 | Bravo | the second";
+        assert_eq!(
+            parse_ban_list(output),
+            Some(BanListPage {
+                total: 3,
+                page: 2,
+                pages: 2,
+                entries: vec![
+                    ListedBan {
+                        identity_id: "b2276213-36cd-4e24-8c75-ccd0f1753019".to_string(),
+                        name: "Willard".to_string(),
+                    },
+                    ListedBan {
+                        identity_id: "9f8e7d6c-5b4a-4321-8fed-cba987654321".to_string(),
+                        name: "Bravo | the second".to_string(),
+                    },
+                ],
+            })
+        );
+        assert_eq!(
+            parse_ban_list("Server has no bans to list.").map(|p| p.entries.len()),
+            Some(0)
+        );
+        assert_eq!(parse_ban_list("Unknown command"), None);
+        assert_eq!(parse_ban_list(""), None);
     }
 
     #[tokio::test]

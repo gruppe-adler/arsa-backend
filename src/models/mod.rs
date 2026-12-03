@@ -1,3 +1,4 @@
+pub mod ban;
 pub mod defaults;
 pub mod log;
 pub mod player;

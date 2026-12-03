@@ -205,6 +205,7 @@ async fn main() -> anyhow::Result<()> {
         .routes(routes!(post_rcon_kick))
         .routes(routes!(post_rcon_ban))
         .routes(routes!(post_rcon_unban))
+        .routes(routes!(get_rcon_bans))
         .routes(routes!(get_stats))
         .routes(routes!(get_size_method))
         .routes(routes!(get_profile_files))
