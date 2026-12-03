@@ -24,6 +24,10 @@ pub enum LogAction {
     ImagePullStarted,
     #[sea_orm(num_value = 7)]
     RconCommand,
+    #[sea_orm(num_value = 8)]
+    ImagePullFinished,
+    #[sea_orm(num_value = 9)]
+    ImagePullFailed,
 }
 
 #[sea_orm::model]
