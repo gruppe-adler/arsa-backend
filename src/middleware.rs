@@ -106,13 +106,20 @@ pub async fn get_claims(
     let session_id = cookie_manager
         .get("session")
         .map(|cookie| cookie.value().to_string())?;
+    session_claims(state, Some(cookie_manager), &session_id).await
+}
 
-    let sessions = state.sessions.read().await;
-    let claims = sessions.get(&session_id)?.clone();
-    drop(sessions);
+/// The session's claims, refreshed when due. `None` when the user has to sign in again. With a
+/// `cookie_manager`, a refresh sets the session cookie again; a WebSocket has none to set it with.
+pub async fn session_claims(
+    state: &Arc<AppState>,
+    cookie_manager: Option<&CookieManager>,
+    session_id: &str,
+) -> Option<crate::endpoints::auth::Claims> {
+    let claims = state.sessions.read().await.get(session_id)?.clone();
 
     if claims.needs_refresh() {
-        return crate::endpoints::auth::refresh_session(state, cookie_manager, &session_id).await;
+        return crate::endpoints::auth::refresh_session(state, cookie_manager, session_id).await;
     }
 
     Some(claims)

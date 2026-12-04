@@ -31,6 +31,7 @@ use tokio::{
     fs, signal,
     sync::{Mutex, RwLock, broadcast},
     task::JoinHandle,
+    time::{Duration, Instant, interval_at},
 };
 use tokio_util::sync::CancellationToken;
 use tower::ServiceBuilder;
@@ -47,7 +48,7 @@ use crate::{
         auth::*, defaults::*, image::*, log::*, port_group::*, rcon::*, server::*, settings::*,
         workshop::*,
     },
-    middleware::{auth_middleware, get_claims, origin_middleware},
+    middleware::{auth_middleware, origin_middleware, session_claims},
     models::{
         requests::EditProfileFileRequest,
         responses::{LogType, ProfileFileListResponse},
@@ -394,11 +395,13 @@ async fn ws_handler(
     State(state): State<Arc<AppState>>,
     cookie_manager: CookieManager,
 ) -> impl IntoResponse {
-    if let Some(claims) = get_claims(&state, &cookie_manager).await {
-        if !claims.has_role(&AppConfig::get().access_role) {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
-    } else {
+    let Some(session_id) = cookie_manager
+        .get("session")
+        .map(|cookie| cookie.value().to_string())
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !session_has_access(&state, Some(&cookie_manager), &session_id).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
@@ -409,17 +412,65 @@ async fn ws_handler(
     };
     println!("`{user_agent}` at {addr} connected.");
 
-    ws.on_upgrade(move |socket| handle_socket(socket, addr, state))
+    ws.on_upgrade(move |socket| handle_socket(socket, addr, state, session_id))
 }
 
-async fn handle_socket(socket: WebSocket, _who: SocketAddr, state: Arc<AppState>) {
+/// How often an open WebSocket checks that its session still exists and has the access role.
+const WS_SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Close code for a session that ended. The frontend doesn't reconnect after it, and signs in again.
+const WS_CLOSE_SESSION_ENDED: u16 = 4001;
+
+async fn session_has_access(
+    state: &Arc<AppState>,
+    cookie_manager: Option<&CookieManager>,
+    session_id: &str,
+) -> bool {
+    session_claims(state, cookie_manager, session_id)
+        .await
+        .is_some_and(|claims| claims.has_role(&AppConfig::get().access_role))
+}
+
+/// Resolves once the session has ended: signed out, refused by the provider, expired, or without
+/// the access role. Otherwise an open WebSocket would keep sending updates after any of these.
+/// Runs apart from the socket, so a slow refresh doesn't hold up the client's pings.
+async fn session_ended(state: Arc<AppState>, session_id: String) {
+    let mut checks = interval_at(
+        Instant::now() + WS_SESSION_CHECK_INTERVAL,
+        WS_SESSION_CHECK_INTERVAL,
+    );
+    loop {
+        checks.tick().await;
+        if !session_has_access(&state, None, &session_id).await {
+            return;
+        }
+    }
+}
+
+async fn handle_socket(
+    socket: WebSocket,
+    _who: SocketAddr,
+    state: Arc<AppState>,
+    session_id: String,
+) {
     let (sender, mut receiver) = socket.split();
     let sender = Arc::new(tokio::sync::Mutex::new(sender));
 
     let rx = state.channel.subscribe();
     let send_task = tokio::spawn(forward_broadcast(rx, sender.clone()));
+    let mut session_watch = tokio::spawn(session_ended(state.clone(), session_id));
 
-    while let Some(msg) = receiver.next().await {
+    loop {
+        let msg = tokio::select! {
+            msg = receiver.next() => msg,
+            _ = &mut session_watch => {
+                let mut s = sender.lock().await;
+                send_close_message(&mut s, WS_CLOSE_SESSION_ENDED, "Session ended").await;
+                break;
+            }
+        };
+        let Some(msg) = msg else {
+            break;
+        };
         if let Ok(msg) = msg {
             if let Message::Text(txt) = msg {
                 if txt == "ping" {
@@ -443,6 +494,7 @@ async fn handle_socket(socket: WebSocket, _who: SocketAddr, state: Arc<AppState>
 
     // The client is gone, stop forwarding broadcasts to it.
     send_task.abort();
+    session_watch.abort();
 }
 
 /// Forwards broadcast messages to a WebSocket client until the client or the channel goes away.
@@ -537,6 +589,42 @@ mod tests {
         Regex::new("^logs_([0-9]{4})-([0-9]{2})-([0-9]{2})_([0-9]{2})-([0-9]{2})-([0-9]{2})$")
             .unwrap()
     });
+
+    #[tokio::test]
+    async fn websockets_lose_access_with_the_session() {
+        crate::test_support::init_config();
+        let state = crate::test_support::state().await;
+        let claims = |roles: &[&str]| -> crate::endpoints::auth::Claims {
+            serde_json::from_value(serde_json::json!({
+                "sub": "test-user",
+                "realm_access": { "roles": roles },
+                // Not due for refresh
+                "exp": chrono::Utc::now().timestamp() + 3600,
+            }))
+            .unwrap()
+        };
+        let insert = |session: crate::endpoints::auth::Claims| {
+            let state = state.clone();
+            async move {
+                state
+                    .sessions
+                    .write()
+                    .await
+                    .insert("session".to_string(), session);
+            }
+        };
+
+        insert(claims(&[crate::test_support::ACCESS_ROLE])).await;
+        assert!(super::session_has_access(&state, None, "session").await);
+
+        // The access role was taken away
+        insert(claims(&[])).await;
+        assert!(!super::session_has_access(&state, None, "session").await);
+
+        // Signed out
+        state.sessions.write().await.remove("session");
+        assert!(!super::session_has_access(&state, None, "session").await);
+    }
 
     #[test]
     fn test_regex() {

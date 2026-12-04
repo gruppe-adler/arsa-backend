@@ -345,7 +345,7 @@ fn build_session_removal_cookie() -> Cookie<'static> {
 /// starts well before that, so a short outage doesn't sign anyone out.
 pub async fn refresh_session(
     state: &Arc<AppState>,
-    cookie_manager: &CookieManager,
+    cookie_manager: Option<&CookieManager>,
     session_id: &str,
 ) -> Option<Claims> {
     let lock = session_refresh_lock(session_id);
@@ -368,7 +368,9 @@ pub async fn refresh_session(
             let session = sessions.get_mut(session_id)?;
             *session = refreshed_claims.clone();
             drop(sessions);
-            cookie_manager.add(build_session_cookie(session_id));
+            if let Some(cookie_manager) = cookie_manager {
+                cookie_manager.add(build_session_cookie(session_id));
+            }
             Some(refreshed_claims)
         }
         Err(RefreshError::Rejected) => {
