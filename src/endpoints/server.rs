@@ -827,7 +827,7 @@ pub async fn put_profile_file(
 }
 
 #[utoipa::path(
-    get,
+    post,
     tag = "server",
     path = "/{id}/start", params(IdParams),
     responses(
@@ -1140,7 +1140,7 @@ pub async fn server_update_player_count(
 }
 
 #[utoipa::path(
-    get,
+    post,
     tag = "server",
     path = "/{id}/stop",
     params(IdParams),

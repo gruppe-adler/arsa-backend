@@ -220,7 +220,7 @@ async fn main() -> anyhow::Result<()> {
         .routes(routes!(post_server, put_server))
         .routes(routes!(get_servers))
         .routes(routes!(get_public_ip))
-        .routes(routes!(get_pull_image))
+        .routes(routes!(post_pull_image))
         .routes(routes!(get_pull_logs))
         .routes(routes!(get_image_version))
         .routes(routes!(update_scenarios_from_branch))
