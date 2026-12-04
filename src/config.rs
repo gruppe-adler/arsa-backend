@@ -23,6 +23,9 @@ pub struct AppConfig {
     pub server_network: String,
     /// Publish the RCON port on the host. Off by default, only the backend needs to reach it.
     pub publish_rcon: bool,
+    /// Publish the A2S port on the host. On by default, for trackers like BattleMetrics. The
+    /// backend queries A2S over `server_network` either way.
+    pub publish_a2s: bool,
 }
 
 static CONFIG: OnceLock<AppConfig> = OnceLock::new();
@@ -64,6 +67,9 @@ impl AppConfig {
             publish_rcon: std::env::var("ARSA_PUBLISH_RCON")
                 .map(|v| v.parse().unwrap_or(false))
                 .unwrap_or(false),
+            publish_a2s: std::env::var("ARSA_PUBLISH_A2S")
+                .map(|v| v.parse().unwrap_or(true))
+                .unwrap_or(true),
         }
     }
 
