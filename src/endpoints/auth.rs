@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
+};
 
 use ::reqwest::{StatusCode, header};
 use axum::{
@@ -73,9 +77,25 @@ impl Claims {
         let now = Utc::now().timestamp() as usize;
         self.exp <= now + refresh_window_seconds
     }
+
+    /// Whether the browser can't have the session cookie anymore. The cookie is set again with
+    /// every refresh, which moves `exp` past the time it was set, so it is gone
+    /// `SESSION_MAX_AGE_SECONDS` after `exp` at the latest.
+    fn is_abandoned(&self, now: usize) -> bool {
+        self.exp + SESSION_MAX_AGE_SECONDS < now
+    }
 }
 
 pub const SESSION_REFRESH_WINDOW_SECONDS: usize = 300;
+/// How long the session cookie lasts. Every refresh sets it again.
+const SESSION_MAX_AGE_SECONDS: usize = 86400;
+/// How long a user has to sign in at the provider.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
+/// Logins in progress that are kept at most. `/login` needs no session, so this keeps anyone from
+/// filling memory with logins they never finish.
+const MAX_PENDING_LOGINS: usize = 1000;
+/// How long the provider's discovery document and keys are used before they are fetched again.
+const OIDC_CLIENT_MAX_AGE: Duration = Duration::from_secs(3600);
 
 type KeycloakClient = Client<
     KeycloakAdditionalClaims,
@@ -106,23 +126,105 @@ type KeycloakClient = Client<
     EndpointMaybeSet,
 >;
 
-fn build_http_client() -> reqwest::Client {
+type KeycloakIdToken = IdToken<
+    KeycloakAdditionalClaims,
+    core::CoreGenderClaim,
+    core::CoreJweContentEncryptionAlgorithm,
+    core::CoreJwsSigningAlgorithm,
+>;
+
+/// For the requests to the provider. The timeout keeps a provider that doesn't answer from holding
+/// up refreshes, which run one at a time.
+static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::ClientBuilder::new()
         .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
         .build()
         .expect("Couldn't build http_client")
+});
+
+struct CachedOidcClient {
+    fetched: Instant,
+    client: Arc<KeycloakClient>,
+}
+
+static OIDC_CLIENT: tokio::sync::Mutex<Option<CachedOidcClient>> =
+    tokio::sync::Mutex::const_new(None);
+
+/// Refreshes run one at a time. Requests that come in together with an expiring session would
+/// otherwise all send the same refresh token, and when the provider rotates refresh tokens all but
+/// the first are rejected, which signs the user out.
+static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The OIDC client, from the provider's discovery document. Kept for `OIDC_CLIENT_MAX_AGE`, so
+/// logins and refreshes don't each fetch the document and the provider's keys again.
+async fn oidc_client() -> Result<Arc<KeycloakClient>, ArsaError> {
+    let mut cached = OIDC_CLIENT.lock().await;
+    if let Some(cached) = cached.as_ref()
+        && cached.fetched.elapsed() < OIDC_CLIENT_MAX_AGE
+    {
+        return Ok(cached.client.clone());
+    }
+
+    let client = Arc::new(build_oidc_client().await?);
+    *cached = Some(CachedOidcClient {
+        fetched: Instant::now(),
+        client: client.clone(),
+    });
+    Ok(client)
+}
+
+#[derive(Debug)]
+enum VerifyError {
+    /// The provider's keys couldn't be fetched
+    Unavailable(ArsaError),
+    /// The token isn't valid
+    Invalid(ClaimsVerificationError),
+}
+
+impl From<VerifyError> for ArsaError {
+    fn from(err: VerifyError) -> Self {
+        match err {
+            VerifyError::Unavailable(err) => err,
+            VerifyError::Invalid(err) => ArsaError::UnknownError(err.to_string()),
+        }
+    }
+}
+
+/// Verifies an ID token. When that fails with the cached keys, the provider may have rotated its
+/// signing keys, so it is verified once more with freshly fetched ones. Returns the client whose
+/// keys verified the token, too.
+async fn verify_id_token<N>(
+    id_token: &KeycloakIdToken,
+    nonce: N,
+) -> Result<(Arc<KeycloakClient>, &KeycloakIdTokenClaims), VerifyError>
+where
+    N: NonceVerifier + Copy,
+{
+    let client = oidc_client().await.map_err(VerifyError::Unavailable)?;
+    let verified = id_token.claims(&client.id_token_verifier(), nonce);
+    if let Ok(claims) = verified {
+        return Ok((client, claims));
+    }
+
+    OIDC_CLIENT.lock().await.take();
+    let client = oidc_client().await.map_err(VerifyError::Unavailable)?;
+    let claims = id_token
+        .claims(&client.id_token_verifier(), nonce)
+        .map_err(VerifyError::Invalid)?;
+    Ok((client, claims))
 }
 
 async fn build_oidc_client() -> Result<KeycloakClient, ArsaError> {
     let config = AppConfig::get();
-    let http_client = build_http_client();
+    let http_client = &*HTTP_CLIENT;
 
     let issuer_url = IssuerUrl::new(config.oidc_issuer.clone()).map_err(|err| {
         println!("OIDC: {:?}", err);
         ArsaError::UnknownError(err.to_string())
     })?;
 
-    let provider_metadata = CoreProviderMetadata::discover_async(issuer_url, &http_client)
+    let provider_metadata = CoreProviderMetadata::discover_async(issuer_url, http_client)
         .await
         .map_err(|err| {
             println!("OIDC: {:?}", err);
@@ -172,67 +274,102 @@ pub fn build_session_cookie(session_id: &str) -> Cookie<'static> {
         .with_http_only(true)
         .with_same_site(SameSite::None)
         .with_secure(true)
-        .with_max_age(Duration::from_secs(86400))
+        .with_max_age(Duration::from_secs(SESSION_MAX_AGE_SECONDS as u64))
 }
 
+/// Refreshes the session's tokens. `None` when the user has to sign in again.
 pub async fn refresh_session(
     state: &Arc<AppState>,
     cookie_manager: &CookieManager,
     session_id: &str,
-    claims: &Claims,
 ) -> Option<Claims> {
-    let refresh_token = claims.refresh_token.as_ref()?;
-    let client = build_oidc_client().await.ok()?;
-    let http_client = build_http_client();
+    let _refreshing = REFRESH_LOCK.lock().await;
+
+    // Read the session only now: a request that waited for the lock may find it refreshed already.
+    let claims = state.sessions.read().await.get(session_id)?.clone();
+    if !claims.needs_refresh(SESSION_REFRESH_WINDOW_SECONDS) {
+        return Some(claims);
+    }
+
+    match refresh_claims(&claims).await {
+        Ok(refreshed_claims) => {
+            state
+                .sessions
+                .write()
+                .await
+                .insert(session_id.to_string(), refreshed_claims.clone());
+            cookie_manager.add(build_session_cookie(session_id));
+            Some(refreshed_claims)
+        }
+        Err(RefreshError::Rejected) => {
+            // It won't work later either, so the session is gone.
+            state.sessions.write().await.remove(session_id);
+            None
+        }
+        // The provider may be back for the next request.
+        Err(RefreshError::Unavailable) => None,
+    }
+}
+
+enum RefreshError {
+    /// The provider couldn't be asked
+    Unavailable,
+    /// The provider refused the refresh, or its answer doesn't vouch for the user
+    Rejected,
+}
+
+async fn refresh_claims(claims: &Claims) -> Result<Claims, RefreshError> {
+    let refresh_token = claims
+        .refresh_token
+        .as_ref()
+        .ok_or(RefreshError::Rejected)?;
+    let client = oidc_client().await.map_err(|_| RefreshError::Unavailable)?;
 
     let token_response = client
         .exchange_refresh_token(&RefreshToken::new(refresh_token.clone()))
         .map_err(|err| {
             eprintln!("Failed to build OIDC refresh request: {err}");
-        })
-        .ok()?
-        .request_async(&http_client)
+            RefreshError::Unavailable
+        })?
+        .request_async(&*HTTP_CLIENT)
         .await
         .map_err(|err| {
             eprintln!("Failed to refresh OIDC session: {err}");
-        })
-        .ok()?;
+            match err {
+                RequestTokenError::ServerResponse(_) => RefreshError::Rejected,
+                _ => RefreshError::Unavailable,
+            }
+        })?;
 
     // Take roles and profile from the refreshed ID token, not the old session: roles taken away
     // in the identity provider then end the user's access at the next refresh. Without an ID
     // token the roles can't be checked, so the session ends.
     let Some(id_token) = token_response.extra_fields().id_token() else {
         eprintln!("OIDC refresh returned no ID token, ending session");
-        return None;
+        return Err(RefreshError::Rejected);
     };
     // A refreshed ID token carries the nonce of the login or none at all, so it isn't checked.
-    let id_token_claims = id_token
-        .claims(&client.id_token_verifier(), |_: Option<&Nonce>| Ok(()))
+    let (_, id_token_claims) = verify_id_token(id_token, |_: Option<&Nonce>| Ok(()))
+        .await
         .map_err(|err| {
-            eprintln!("Refreshed ID token is invalid: {err}");
-        })
-        .ok()?;
+            eprintln!("Couldn't verify the refreshed ID token: {err:?}");
+            match err {
+                VerifyError::Unavailable(_) => RefreshError::Unavailable,
+                VerifyError::Invalid(_) => RefreshError::Rejected,
+            }
+        })?;
     if id_token_claims.subject().as_str() != claims.sub {
         eprintln!("Refreshed ID token is for another user, ending session");
-        return None;
+        return Err(RefreshError::Rejected);
     }
 
-    let refreshed_claims = claims_from_id_token(
+    Ok(claims_from_id_token(
         id_token_claims,
         token_response
             .refresh_token()
             .map(|token| token.secret().to_string())
             .or_else(|| claims.refresh_token.clone()),
-    );
-
-    {
-        let mut sessions = state.sessions.write().await;
-        sessions.insert(session_id.to_string(), refreshed_claims.clone());
-    }
-
-    cookie_manager.add(build_session_cookie(session_id));
-
-    Some(refreshed_claims)
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,6 +381,25 @@ pub struct CallbackQuery {
 pub struct OidcAuthState {
     pkce_verifier: String,
     nonce: String,
+    started: Instant,
+}
+
+/// Drops logins older than `LOGIN_TIMEOUT`, and the oldest ones while there are
+/// `MAX_PENDING_LOGINS` or more, to make room for one more.
+fn prune_pending_logins(pending: &mut HashMap<String, OidcAuthState>, now: Instant) {
+    pending.retain(|_, login| now.saturating_duration_since(login.started) < LOGIN_TIMEOUT);
+
+    if pending.len() >= MAX_PENDING_LOGINS {
+        let mut by_age: Vec<(Instant, String)> = pending
+            .iter()
+            .map(|(csrf, login)| (login.started, csrf.clone()))
+            .collect();
+        by_age.sort_unstable();
+        let excess = pending.len() + 1 - MAX_PENDING_LOGINS;
+        for (_, csrf) in by_age.into_iter().take(excess) {
+            pending.remove(&csrf);
+        }
+    }
 }
 
 #[utoipa::path(
@@ -253,7 +409,7 @@ pub struct OidcAuthState {
     responses((status = SEE_OTHER, description = "Redirect to the configured OpenID provider"))
 )]
 pub async fn login(State(state): State<Arc<AppState>>) -> Result<Redirect, ArsaError> {
-    let client = build_oidc_client().await?;
+    let client = oidc_client().await?;
     let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
 
     let (auth_url, csrf_token, nonce) = client
@@ -269,11 +425,13 @@ pub async fn login(State(state): State<Arc<AppState>>) -> Result<Redirect, ArsaE
 
     {
         let mut oauth_states = state.oauth_states.write().await;
+        prune_pending_logins(&mut oauth_states, Instant::now());
         oauth_states.insert(
             csrf_token.secret().to_string(),
             OidcAuthState {
                 pkce_verifier: pkce_verifier.secret().to_string(),
                 nonce: nonce.secret().to_string(),
+                started: Instant::now(),
             },
         );
     }
@@ -298,16 +456,16 @@ pub async fn callback(
         let mut oauth_states = state.oauth_states.write().await;
         oauth_states.remove(&csrf_state)
     }
+    .filter(|login| login.started.elapsed() < LOGIN_TIMEOUT)
     .ok_or(ArsaError::BadRequest)?;
 
-    let client = build_oidc_client().await?;
-    let http_client = build_http_client();
+    let client = oidc_client().await?;
 
     let token_response = client
         .exchange_code(AuthorizationCode::new(code))
         .map_err(|err| ArsaError::UnknownError(err.to_string()))?
         .set_pkce_verifier(PkceCodeVerifier::new(auth_state.pkce_verifier.clone()))
-        .request_async(&http_client)
+        .request_async(&*HTTP_CLIENT)
         .await
         .map_err(|err| ArsaError::UnknownError(err.to_string()))?;
 
@@ -315,11 +473,9 @@ pub async fn callback(
         .extra_fields()
         .id_token()
         .ok_or_else(|| ArsaError::UnknownError("Server did not return an ID token".to_string()))?;
-    let id_token_verifier = client.id_token_verifier();
     let nonce = Nonce::new(auth_state.nonce.clone());
-    let id_token_claims = id_token
-        .claims(&id_token_verifier, &nonce)
-        .map_err(|err| ArsaError::UnknownError(err.to_string()))?;
+    let (verifying_client, id_token_claims) = verify_id_token(id_token, &nonce).await?;
+    let id_token_verifier = verifying_client.id_token_verifier();
 
     let session_id = Uuid::new_v4().to_string();
     let app_claims = claims_from_id_token(
@@ -353,6 +509,8 @@ pub async fn callback(
 
     {
         let mut sessions = state.sessions.write().await;
+        let now = Utc::now().timestamp() as usize;
+        sessions.retain(|_, claims| !claims.is_abandoned(now));
         sessions.insert(session_id.clone(), app_claims.clone());
     }
 
@@ -453,6 +611,67 @@ mod tests {
         };
 
         assert!(!claims.needs_refresh(300));
+    }
+
+    fn claims_expiring_at(exp: usize) -> Claims {
+        Claims {
+            sub: "user".to_string(),
+            preferred_username: None,
+            realm_access: None,
+            exp,
+            picture: None,
+            refresh_token: None,
+        }
+    }
+
+    #[test]
+    fn abandons_sessions_only_once_the_cookie_is_gone() {
+        let now = Utc::now().timestamp() as usize;
+        // Expired an hour ago: the browser still has the cookie, the next request refreshes it.
+        assert!(!claims_expiring_at(now - 3600).is_abandoned(now));
+        assert!(!claims_expiring_at(now - SESSION_MAX_AGE_SECONDS).is_abandoned(now));
+        assert!(claims_expiring_at(now - SESSION_MAX_AGE_SECONDS - 1).is_abandoned(now));
+    }
+
+    fn pending_login(started: Instant) -> OidcAuthState {
+        OidcAuthState {
+            pkce_verifier: String::new(),
+            nonce: String::new(),
+            started,
+        }
+    }
+
+    #[test]
+    fn drops_logins_that_timed_out() {
+        let start = Instant::now();
+        let mut pending = HashMap::from([
+            ("stale".to_string(), pending_login(start)),
+            ("fresh".to_string(), pending_login(start + LOGIN_TIMEOUT)),
+        ]);
+
+        prune_pending_logins(
+            &mut pending,
+            start + LOGIN_TIMEOUT + Duration::from_secs(60),
+        );
+
+        assert_eq!(pending.keys().collect::<Vec<_>>(), ["fresh"]);
+    }
+
+    #[test]
+    fn keeps_room_for_one_more_login_by_dropping_the_oldest() {
+        // Login `i` started `MAX_PENDING_LOGINS - i` ms after `start`, so the last one is the oldest.
+        let start = Instant::now();
+        let mut pending: HashMap<String, OidcAuthState> = (0..MAX_PENDING_LOGINS)
+            .map(|i| {
+                let started = start + Duration::from_millis((MAX_PENDING_LOGINS - i) as u64);
+                (i.to_string(), pending_login(started))
+            })
+            .collect();
+
+        prune_pending_logins(&mut pending, start + Duration::from_secs(5));
+
+        assert_eq!(pending.len(), MAX_PENDING_LOGINS - 1);
+        assert!(!pending.contains_key(&(MAX_PENDING_LOGINS - 1).to_string()));
     }
 
     #[test]

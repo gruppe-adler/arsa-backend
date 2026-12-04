@@ -51,13 +51,7 @@ pub async fn get_claims(
     drop(sessions);
 
     if claims.needs_refresh(crate::endpoints::auth::SESSION_REFRESH_WINDOW_SECONDS) {
-        return crate::endpoints::auth::refresh_session(
-            state,
-            cookie_manager,
-            &session_id,
-            &claims,
-        )
-        .await;
+        return crate::endpoints::auth::refresh_session(state, cookie_manager, &session_id).await;
     }
 
     Some(claims)
