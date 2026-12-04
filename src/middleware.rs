@@ -46,17 +46,20 @@ pub async fn auth_middleware(mut req: Request<Body>, next: Next) -> Result<Respo
 /// The session cookie is `SameSite=None`, so the browser sends it along with requests that other
 /// sites trigger. CORS only keeps them from reading the answer: a form posted from another site
 /// still runs, and WebSockets aren't covered by CORS at all. Browsers send `Origin` with both, so
-/// only the frontend's origins (`ARSA_ALLOWED_ORIGINS`) and the backend's own are let through.
+/// only the frontend's origins (`ARSA_ALLOWED_ORIGINS`) and the backend's own are let through. The
+/// backend's own is the origin of `ARSA_OIDC_CALLBACK_URI`, or the request's `Host`.
 /// Requests without `Origin` don't come from a page in a browser, and pass.
 pub async fn origin_middleware(req: Request<Body>, next: Next) -> Result<Response, StatusCode> {
     let headers = req.headers();
     let needs_check = !req.method().is_safe() || is_websocket_upgrade(headers);
 
+    let config = AppConfig::get();
     if needs_check
         && !origin_allowed(
             headers.get(ORIGIN),
             headers.get(HOST),
-            &AppConfig::get().allowed_origins,
+            &config.allowed_origins,
+            config.backend_origin.as_ref(),
         )
     {
         return Err(StatusCode::FORBIDDEN);
@@ -75,11 +78,12 @@ fn origin_allowed(
     origin: Option<&HeaderValue>,
     host: Option<&HeaderValue>,
     allowed_origins: &[HeaderValue],
+    backend_origin: Option<&HeaderValue>,
 ) -> bool {
     let Some(origin) = origin else {
         return true;
     };
-    if allowed_origins.contains(origin) {
+    if allowed_origins.contains(origin) || backend_origin == Some(origin) {
         return true;
     }
 
@@ -128,6 +132,7 @@ mod tests {
             origin.map(value).as_ref(),
             host.map(value).as_ref(),
             &allowed_origins,
+            Some(&value("https://api.arsa.example.org")),
         )
     }
 
@@ -153,6 +158,19 @@ mod tests {
         assert!(allowed(
             Some("http://localhost:3000"),
             Some("localhost:3000")
+        ));
+    }
+
+    #[test]
+    fn lets_the_backends_own_origin_through_behind_a_proxy() {
+        // The proxy set `Host` to the upstream address.
+        assert!(allowed(
+            Some("https://api.arsa.example.org"),
+            Some("arsa:3000")
+        ));
+        assert!(!allowed(
+            Some("https://evil.example.com"),
+            Some("arsa:3000")
         ));
     }
 
