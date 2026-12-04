@@ -383,6 +383,18 @@ enum RefreshError {
     Rejected,
 }
 
+/// Whether the provider's error means the refresh token won't work again. Any other error, e.g.
+/// `server_error` or `temporarily_unavailable` (also sent with a 5xx), may pass, so the session is
+/// kept like when the provider can't be reached.
+fn ends_session(error: &CoreErrorResponseType) -> bool {
+    matches!(
+        error,
+        CoreErrorResponseType::InvalidGrant
+            | CoreErrorResponseType::InvalidClient
+            | CoreErrorResponseType::UnauthorizedClient
+    )
+}
+
 async fn refresh_claims(claims: &Claims) -> Result<Claims, RefreshError> {
     let refresh_token = claims
         .refresh_token
@@ -401,7 +413,9 @@ async fn refresh_claims(claims: &Claims) -> Result<Claims, RefreshError> {
         .map_err(|err| {
             eprintln!("Failed to refresh OIDC session: {err}");
             match err {
-                RequestTokenError::ServerResponse(_) => RefreshError::Rejected,
+                RequestTokenError::ServerResponse(response) if ends_session(response.error()) => {
+                    RefreshError::Rejected
+                }
                 _ => RefreshError::Unavailable,
             }
         })?;
@@ -728,6 +742,19 @@ mod tests {
         ] {
             assert!(header.contains(attribute), "{header} lacks {attribute}");
         }
+    }
+
+    #[test]
+    fn ends_sessions_only_for_errors_that_last() {
+        assert!(ends_session(&CoreErrorResponseType::InvalidGrant));
+        assert!(ends_session(&CoreErrorResponseType::InvalidClient));
+        assert!(ends_session(&CoreErrorResponseType::UnauthorizedClient));
+        for error in ["server_error", "temporarily_unavailable", "unknown_error"] {
+            assert!(!ends_session(&CoreErrorResponseType::Extension(
+                error.to_string()
+            )));
+        }
+        assert!(!ends_session(&CoreErrorResponseType::InvalidRequest));
     }
 
     #[test]
