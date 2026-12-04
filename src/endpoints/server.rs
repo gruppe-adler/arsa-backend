@@ -19,7 +19,7 @@ use regex::Regex;
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::Set,
-    DeriveActiveEnum, EntityTrait, EnumIter,
+    ColumnTrait, DeriveActiveEnum, EntityTrait, EnumIter, QueryFilter,
     entity::prelude::StringLen,
     prelude::Uuid,
     sea_query::{self},
@@ -1530,6 +1530,10 @@ pub async fn delete_server(
     if delete_result.rows_affected == 0 {
         return Err(ArsaError::NotFound);
     }
+    models::ban::Entity::delete_many()
+        .filter(models::ban::Column::ServerId.eq(id))
+        .exec(&state.db)
+        .await?;
 
     let _ = log_action(
         &state,
