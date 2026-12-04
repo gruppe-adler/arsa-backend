@@ -435,7 +435,7 @@ pub async fn get_crash_log(
 
     let crash_report_path = get_crash_log_path(&id).await?;
 
-    if crash_report_path.exists() {
+    if !crash_report_path.is_file() {
         return Err(ArsaError::NotFound);
     }
 
