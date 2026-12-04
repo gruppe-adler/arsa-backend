@@ -324,6 +324,11 @@ pub fn build_session_cookie(session_id: &str) -> Cookie<'static> {
         .with_max_age(Duration::from_secs(SESSION_MAX_AGE_SECONDS as u64))
 }
 
+/// Removes the session cookie. Its attributes have to match the cookie's, or the browser keeps it.
+fn build_session_removal_cookie() -> Cookie<'static> {
+    build_session_cookie("").with_max_age(Duration::ZERO)
+}
+
 /// Refreshes the session's tokens. `None` when the user has to sign in again.
 ///
 /// When the provider can't be reached, the session keeps its tokens until they expire: refreshing
@@ -642,27 +647,20 @@ pub async fn user_claims(
 }
 
 #[utoipa::path(
-    get,
+    post,
     tag = "auth",
     path = "/logout",
-    responses((status = SEE_OTHER, description = "Redirect to frontend?"))
+    responses((status = SEE_OTHER, description = "Redirect to the frontend"))
 )]
-pub async fn logout(
-    State(state): State<Arc<AppState>>,
-    cookie_manager: CookieManager,
-) -> Result<Redirect, ArsaError> {
-    println!("in loguot");
-    let session_id = cookie_manager
-        .get("session")
-        .map(|cookie| cookie.value().to_string())
-        .ok_or(ArsaError::Unauthorized)?;
-    {
-        let mut sessions = state.sessions.write().await;
-        sessions.remove(&session_id);
+pub async fn logout(State(state): State<Arc<AppState>>, cookie_manager: CookieManager) -> Redirect {
+    // A POST, so the origin check keeps other sites from signing users out: the session cookie is
+    // sent along with their requests too. Without a session there is nothing to end.
+    if let Some(session) = cookie_manager.get("session") {
+        state.sessions.write().await.remove(session.value());
     }
 
-    cookie_manager.remove("session");
-    Ok(Redirect::to(&AppConfig::get().oidc_frontend_uri))
+    cookie_manager.add(build_session_removal_cookie());
+    Redirect::to(&AppConfig::get().oidc_frontend_uri)
 }
 
 #[cfg(test)]
@@ -714,6 +712,20 @@ mod tests {
         let claims = claims_issued(issued, issued + 3600);
         assert!(!claims.needs_refresh_at(issued + 3600 - 301));
         assert!(claims.needs_refresh_at(issued + 3600 - 300));
+    }
+
+    #[test]
+    fn removes_the_session_cookie_where_it_was_set() {
+        let header = build_session_removal_cookie().to_string();
+        for attribute in [
+            "session=;",
+            "Path=/",
+            "Secure",
+            "SameSite=None",
+            "Max-Age=0",
+        ] {
+            assert!(header.contains(attribute), "{header} lacks {attribute}");
+        }
     }
 
     #[test]
