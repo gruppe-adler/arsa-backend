@@ -1273,6 +1273,7 @@ pub struct UuidResponse {
             "name": "My Arma Server",
             "isRunning": false,
             "branch": "stable",
+            "playerCount": 0,
             "config": {
                 "bindAddress": "0.0.0.0",
                 "bindPort": 2302,
@@ -1397,6 +1398,7 @@ pub async fn post_server(
             "name": "My Arma Server",
             "isRunning": false,
             "branch": "stable",
+            "playerCount": 0,
             "config": {
                 "bindAddress": "0.0.0.0",
                 "bindPort": 2302,
