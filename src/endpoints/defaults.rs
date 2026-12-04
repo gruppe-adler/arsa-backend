@@ -1,5 +1,5 @@
 use axum::extract::State;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait, sea_query::OnConflict};
 use std::sync::Arc;
 
 use crate::{
@@ -23,17 +23,27 @@ async fn get_or_seed(state: &Arc<AppState>) -> Result<models::defaults::Model, A
     let seed: models::defaults::Model =
         serde_json::from_str(SEED_JSON).map_err(ArsaError::SerdeError)?;
 
-    let inserted = models::defaults::ActiveModel {
+    // Requests that come in together on a fresh database all find no row. Only the first insert
+    // goes through; the others leave its row alone instead of failing, and all read it back.
+    models::defaults::Entity::insert(models::defaults::ActiveModel {
         id: Set(DEFAULTS_ID),
         name: Set(seed.name),
         branch: Set(seed.branch),
         config: Set(seed.config),
         startup_parameters_wrapper: Set(seed.startup_parameters_wrapper),
-    }
-    .insert(&state.db)
+    })
+    .on_conflict(
+        OnConflict::column(models::defaults::Column::Id)
+            .do_nothing()
+            .to_owned(),
+    )
+    .exec_without_returning(&state.db)
     .await?;
 
-    Ok(inserted)
+    models::defaults::Entity::find_by_id(DEFAULTS_ID)
+        .one(&state.db)
+        .await?
+        .ok_or(ArsaError::NotFound)
 }
 
 #[utoipa::path(
@@ -81,4 +91,28 @@ pub async fn put_defaults(
     .await?;
 
     Ok(AppJson(updated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn seeds_once_when_first_requested_together() {
+        let state = crate::test_support::state().await;
+
+        let results = futures::future::join_all((0..5).map(|_| get_or_seed(&state))).await;
+
+        for result in &results {
+            assert!(result.is_ok(), "{result:?}");
+        }
+        assert_eq!(
+            models::defaults::Entity::find()
+                .all(&state.db)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }
