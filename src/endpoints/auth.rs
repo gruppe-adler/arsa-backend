@@ -656,13 +656,6 @@ pub async fn callback(
         return Ok(StatusCode::UNAUTHORIZED.into_response());
     }
 
-    {
-        let mut sessions = state.sessions.write().await;
-        let now = Utc::now().timestamp() as usize;
-        sessions.retain(|_, claims| !claims.is_abandoned(now));
-        sessions.insert(session_id.clone(), app_claims.clone());
-    }
-
     if let Some(expected_access_token_hash) = id_token_claims.access_token_hash() {
         let actual_access_token_hash = AccessTokenHash::from_token(
             token_response.access_token(),
@@ -677,6 +670,14 @@ pub async fn callback(
         if actual_access_token_hash != *expected_access_token_hash {
             return Err(ArsaError::Unauthorized);
         }
+    }
+
+    // Only a login that passed every check gets a session.
+    {
+        let mut sessions = state.sessions.write().await;
+        let now = Utc::now().timestamp() as usize;
+        sessions.retain(|_, claims| !claims.is_abandoned(now));
+        sessions.insert(session_id.clone(), app_claims.clone());
     }
 
     let cookie = build_session_cookie(&session_id);
