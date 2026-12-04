@@ -92,6 +92,16 @@ impl Claims {
         self.exp <= now + window
     }
 
+    /// After a refresh that didn't go through: try again in `REFRESH_RETRY_SECONDS`, with the
+    /// refresh token the provider answered with, if any. With rotating refresh tokens, the old one
+    /// is revoked once the provider has answered, even if its answer couldn't be checked.
+    fn postpone_refresh(&mut self, now: usize, new_refresh_token: Option<String>) {
+        self.refresh_retry_at = now + REFRESH_RETRY_SECONDS;
+        if new_refresh_token.is_some() {
+            self.refresh_token = new_refresh_token;
+        }
+    }
+
     /// The claims, as long as the tokens haven't expired.
     fn unexpired_at(self, now: usize) -> Option<Self> {
         (now < self.exp).then_some(self)
@@ -367,9 +377,9 @@ pub async fn refresh_session(
             None
         }
         // The provider may be back in a bit.
-        Err(RefreshError::Unavailable) => {
+        Err(RefreshError::Unavailable(new_refresh_token)) => {
             if let Some(session) = state.sessions.write().await.get_mut(session_id) {
-                session.refresh_retry_at = now + REFRESH_RETRY_SECONDS;
+                session.postpone_refresh(now, new_refresh_token);
             }
             claims.unexpired_at(now)
         }
@@ -377,8 +387,9 @@ pub async fn refresh_session(
 }
 
 enum RefreshError {
-    /// The provider couldn't be asked
-    Unavailable,
+    /// The provider couldn't be asked, or its answer couldn't be checked. Holds the refresh token
+    /// the provider answered with, if it did: it may have replaced the session's already.
+    Unavailable(Option<String>),
     /// The provider refused the refresh, or its answer doesn't vouch for the user
     Rejected,
 }
@@ -400,13 +411,15 @@ async fn refresh_claims(claims: &Claims) -> Result<Claims, RefreshError> {
         .refresh_token
         .as_ref()
         .ok_or(RefreshError::Rejected)?;
-    let client = oidc_client().await.map_err(|_| RefreshError::Unavailable)?;
+    let client = oidc_client()
+        .await
+        .map_err(|_| RefreshError::Unavailable(None))?;
 
     let token_response = client
         .exchange_refresh_token(&RefreshToken::new(refresh_token.clone()))
         .map_err(|err| {
             eprintln!("Failed to build OIDC refresh request: {err}");
-            RefreshError::Unavailable
+            RefreshError::Unavailable(None)
         })?
         .request_async(&*HTTP_CLIENT)
         .await
@@ -416,9 +429,12 @@ async fn refresh_claims(claims: &Claims) -> Result<Claims, RefreshError> {
                 RequestTokenError::ServerResponse(response) if ends_session(response.error()) => {
                     RefreshError::Rejected
                 }
-                _ => RefreshError::Unavailable,
+                _ => RefreshError::Unavailable(None),
             }
         })?;
+    let new_refresh_token = token_response
+        .refresh_token()
+        .map(|token| token.secret().to_string());
 
     // Take roles and profile from the refreshed ID token, not the old session: roles taken away
     // in the identity provider then end the user's access at the next refresh. Without an ID
@@ -435,7 +451,7 @@ async fn refresh_claims(claims: &Claims) -> Result<Claims, RefreshError> {
         .map_err(|err| {
             eprintln!("Couldn't verify the refreshed ID token: {err:?}");
             match err {
-                VerifyError::Unavailable(_) => RefreshError::Unavailable,
+                VerifyError::Unavailable(_) => RefreshError::Unavailable(new_refresh_token.clone()),
                 VerifyError::Invalid(_) => RefreshError::Rejected,
             }
         })?;
@@ -446,10 +462,7 @@ async fn refresh_claims(claims: &Claims) -> Result<Claims, RefreshError> {
 
     Ok(claims_from_id_token(
         id_token_claims,
-        token_response
-            .refresh_token()
-            .map(|token| token.secret().to_string())
-            .or_else(|| claims.refresh_token.clone()),
+        new_refresh_token.or_else(|| claims.refresh_token.clone()),
     ))
 }
 
@@ -755,6 +768,19 @@ mod tests {
             )));
         }
         assert!(!ends_session(&CoreErrorResponseType::InvalidRequest));
+    }
+
+    #[test]
+    fn keeps_the_new_refresh_token_when_a_refresh_is_postponed() {
+        let mut claims = claims_issued(1_000_000, 1_000_300);
+        claims.refresh_token = Some("old".to_string());
+
+        claims.postpone_refresh(1_000_200, None);
+        assert_eq!(claims.refresh_token.as_deref(), Some("old"));
+        assert_eq!(claims.refresh_retry_at, 1_000_200 + REFRESH_RETRY_SECONDS);
+
+        claims.postpone_refresh(1_000_250, Some("new".to_string()));
+        assert_eq!(claims.refresh_token.as_deref(), Some("new"));
     }
 
     #[test]
