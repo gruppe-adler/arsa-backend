@@ -124,6 +124,10 @@ const REFRESH_RETRY_SECONDS: usize = 30;
 const SESSION_MAX_AGE_SECONDS: usize = 86400;
 /// How long a user has to sign in at the provider.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
+/// Pending logins a browser may hold at once. Every visit to `/login` adds a cookie that's sent
+/// with every request until it times out, so without a limit reloads during the sign-in would
+/// pile them up until the `Cookie` header outgrows a proxy's limit.
+const MAX_PENDING_LOGINS: usize = 5;
 /// How long the provider's discovery document and keys are used before they are fetched again.
 const OIDC_CLIENT_MAX_AGE: Duration = Duration::from_secs(3600);
 
@@ -487,11 +491,29 @@ struct PendingLogin {
     nonce: String,
 }
 
+const PENDING_LOGIN_COOKIE_PREFIX: &str = "__Host-arsa-login-";
+
 impl PendingLogin {
     /// One cookie per login, so logins started in several tabs don't replace each other.
     /// `__Host-` keeps other subdomains from setting it.
     fn cookie_name(csrf_state: &str) -> String {
-        format!("__Host-arsa-login-{csrf_state}")
+        format!("{PENDING_LOGIN_COOKIE_PREFIX}{csrf_state}")
+    }
+
+    /// The states of the pending-login cookies to remove before another login is added: all of
+    /// them once `MAX_PENDING_LOGINS` is reached. Their age isn't known, so none is kept over
+    /// another; that many logins at once in one browser are mostly abandoned ones, and a tab
+    /// whose login was dropped answers 400 on its callback and is signed in again from there.
+    fn states_to_drop<'a>(cookie_names: impl Iterator<Item = &'a str>) -> Vec<String> {
+        let states: Vec<String> = cookie_names
+            .filter_map(|name| name.strip_prefix(PENDING_LOGIN_COOKIE_PREFIX))
+            .map(str::to_string)
+            .collect();
+        if states.len() >= MAX_PENDING_LOGINS {
+            states
+        } else {
+            Vec::new()
+        }
     }
 
     /// Lax: the callback is a top-level navigation from the provider, which a Lax cookie is sent
@@ -555,6 +577,10 @@ pub async fn login(cookie_manager: CookieManager) -> Result<Redirect, ArsaError>
         pkce_verifier: pkce_verifier.secret().to_string(),
         nonce: nonce.secret().to_string(),
     };
+    let cookies = cookie_manager.cookie();
+    for csrf_state in PendingLogin::states_to_drop(cookies.iter().map(|cookie| cookie.name())) {
+        cookie_manager.add(PendingLogin::removal_cookie(&csrf_state));
+    }
     cookie_manager.add(pending_login.cookie(csrf_token.secret()));
 
     Ok(Redirect::to(auth_url.as_str()))
@@ -839,6 +865,27 @@ mod tests {
         assert!(header.contains("Max-Age=0"), "{header}");
         assert!(header.contains("Path=/"), "{header}");
         assert!(header.contains("Secure"), "{header}");
+    }
+
+    #[test]
+    fn drops_pending_logins_once_there_are_too_many() {
+        let names = |count: usize| -> Vec<String> {
+            (0..count)
+                .map(|i| PendingLogin::cookie_name(&format!("state{i}")))
+                .chain(["session".to_string(), "other".to_string()])
+                .collect()
+        };
+
+        let few = names(MAX_PENDING_LOGINS - 1);
+        assert!(PendingLogin::states_to_drop(few.iter().map(String::as_str)).is_empty());
+
+        let many = names(MAX_PENDING_LOGINS);
+        let mut dropped = PendingLogin::states_to_drop(many.iter().map(String::as_str));
+        dropped.sort();
+        let expected: Vec<String> = (0..MAX_PENDING_LOGINS)
+            .map(|i| format!("state{i}"))
+            .collect();
+        assert_eq!(dropped, expected);
     }
 
     #[test]
