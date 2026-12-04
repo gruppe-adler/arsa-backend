@@ -48,7 +48,7 @@ fn origin_of(url: &str) -> Option<HeaderValue> {
 impl AppConfig {
     fn from_env() -> Self {
         let callback_uri = std::env::var("ARSA_OIDC_CALLBACK_URI")
-            .unwrap_or_else(|_| "http://localhost:3000/callback".to_string());
+            .unwrap_or_else(|_| "http://localhost:3000/api/v2/auth/callback".to_string());
         AppConfig {
             allowed_origins: if let Ok(origins_env) = std::env::var("ARSA_ALLOWED_ORIGINS") {
                 origins_env
@@ -67,7 +67,7 @@ impl AppConfig {
             oidc_callback_uri: callback_uri.clone(),
             backend_origin: origin_of(&callback_uri),
             oidc_frontend_uri: std::env::var("ARSA_OIDC_FRONTEND_URI")
-                .unwrap_or_else(|_| "http://localhost:5173/callback".to_string()),
+                .unwrap_or_else(|_| "http://localhost:5173/".to_string()),
             use_volume: std::env::var("ARSA_USE_VOLUME")
                 .unwrap_or("false".to_string())
                 .parse()
