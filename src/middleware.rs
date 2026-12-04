@@ -117,16 +117,20 @@ pub async fn get_claims(
 }
 
 /// The session's claims, refreshed when due. `None` when the user has to sign in again. With a
-/// `cookie_manager`, a refresh sets the session cookie again; a WebSocket has none to set it with.
+/// `cookie_manager`, the session cookie is set again when due; a WebSocket has none to set it with.
 pub async fn session_claims(
     state: &Arc<AppState>,
     cookie_manager: Option<&CookieManager>,
     session_id: &str,
 ) -> Option<crate::endpoints::auth::Claims> {
-    let claims = state.sessions.read().await.get(session_id)?.clone();
+    let mut claims = state.sessions.read().await.get(session_id)?.clone();
 
     if claims.needs_refresh() {
-        return crate::endpoints::auth::refresh_session(state, cookie_manager, session_id).await;
+        claims = crate::endpoints::auth::refresh_session(state, session_id).await?;
+    }
+    if let Some(cookie_manager) = cookie_manager {
+        crate::endpoints::auth::renew_session_cookie(state, cookie_manager, session_id, &claims)
+            .await;
     }
 
     Some(claims)
@@ -233,6 +237,58 @@ mod tests {
             Some("http://localhost:8000"),
             Some("localhost:3000")
         ));
+    }
+
+    #[tokio::test]
+    async fn renews_the_session_cookie_even_after_a_websocket_used_the_session() {
+        crate::test_support::init_config();
+        let state = crate::test_support::state().await;
+        let session: crate::endpoints::auth::Claims = serde_json::from_value(serde_json::json!({
+            "sub": "test-user",
+            // Not due for refresh
+            "exp": chrono::Utc::now().timestamp() + 3600,
+        }))
+        .unwrap();
+        state
+            .sessions
+            .write()
+            .await
+            .insert("session".to_string(), session);
+        let sets_cookie = |cookie_manager: &CookieManager| {
+            cookie_manager
+                .as_header_value()
+                .iter()
+                .any(|header| header.starts_with("session=session;"))
+        };
+
+        // A WebSocket's check can't set the cookie, and leaves it due.
+        assert!(session_claims(&state, None, "session").await.is_some());
+        let request = CookieManager::new(Default::default());
+        assert!(
+            session_claims(&state, Some(&request), "session")
+                .await
+                .is_some()
+        );
+        assert!(sets_cookie(&request));
+
+        // Just set
+        let request = CookieManager::new(Default::default());
+        assert!(
+            session_claims(&state, Some(&request), "session")
+                .await
+                .is_some()
+        );
+        assert!(!sets_cookie(&request));
+
+        // Signed out
+        state.sessions.write().await.remove("session");
+        let request = CookieManager::new(Default::default());
+        assert!(
+            session_claims(&state, Some(&request), "session")
+                .await
+                .is_none()
+        );
+        assert!(!sets_cookie(&request));
     }
 
     #[test]

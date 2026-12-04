@@ -65,6 +65,9 @@ pub struct Claims {
     /// When to try again after the provider couldn't be reached for a refresh
     #[serde(skip)]
     refresh_retry_at: usize,
+    /// When the browser was last sent the session cookie
+    #[serde(skip)]
+    cookie_set_at: usize,
 }
 
 impl Claims {
@@ -107,11 +110,14 @@ impl Claims {
         (now < self.exp).then_some(self)
     }
 
-    /// Whether the browser can't have the session cookie anymore. The cookie is set again with
-    /// every refresh, which moves `exp` past the time it was set, so it is gone
-    /// `SESSION_MAX_AGE_SECONDS` after `exp` at the latest.
+    /// Whether the session cookie should be set again, to last another `SESSION_MAX_AGE_SECONDS`.
+    fn cookie_renewal_due(&self, now: usize) -> bool {
+        now >= self.cookie_set_at + SESSION_COOKIE_RENEWAL_SECONDS
+    }
+
+    /// Whether the browser can't have the session cookie anymore.
     fn is_abandoned(&self, now: usize) -> bool {
-        self.exp + SESSION_MAX_AGE_SECONDS < now
+        self.cookie_set_at + SESSION_MAX_AGE_SECONDS < now
     }
 }
 
@@ -120,8 +126,11 @@ const MAX_REFRESH_WINDOW_SECONDS: usize = 300;
 /// How long a session waits before it tries to refresh again when the provider couldn't be reached.
 /// Without it, every request of the session would wait for the provider's timeout in turn.
 const REFRESH_RETRY_SECONDS: usize = 30;
-/// How long the session cookie lasts. Every refresh sets it again.
+/// How long the session cookie lasts.
 const SESSION_MAX_AGE_SECONDS: usize = 86400;
+/// How often a session in use gets its cookie set again, so it lasts `SESSION_MAX_AGE_SECONDS`
+/// from then.
+const SESSION_COOKIE_RENEWAL_SECONDS: usize = 300;
 /// How long a user has to sign in at the provider.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
 /// Pending logins a browser may hold at once. Every visit to `/login` adds a cookie that's sent
@@ -326,6 +335,7 @@ fn claims_from_id_token(
             .map(|url| url.as_str().to_string()),
         refresh_token,
         refresh_retry_at: 0,
+        cookie_set_at: 0,
     }
 }
 
@@ -343,15 +353,31 @@ fn build_session_removal_cookie() -> Cookie<'static> {
     build_session_cookie("").with_max_age(Duration::ZERO)
 }
 
+/// Sets the session cookie again once it is `SESSION_COOKIE_RENEWAL_SECONDS` old, so it lasts as
+/// long as the session is in use. This isn't tied to refreshes: an open WebSocket refreshes its
+/// session too, but can't set a cookie, and HTTP requests would then find nothing to refresh.
+pub async fn renew_session_cookie(
+    state: &Arc<AppState>,
+    cookie_manager: &CookieManager,
+    session_id: &str,
+    claims: &Claims,
+) {
+    let now = Utc::now().timestamp() as usize;
+    if !claims.cookie_renewal_due(now) {
+        return;
+    }
+    // Only if the session is still there: the user may have signed out meanwhile.
+    if let Some(session) = state.sessions.write().await.get_mut(session_id) {
+        session.cookie_set_at = now;
+        cookie_manager.add(build_session_cookie(session_id));
+    }
+}
+
 /// Refreshes the session's tokens. `None` when the user has to sign in again.
 ///
 /// When the provider can't be reached, the session keeps its tokens until they expire: refreshing
 /// starts well before that, so a short outage doesn't sign anyone out.
-pub async fn refresh_session(
-    state: &Arc<AppState>,
-    cookie_manager: Option<&CookieManager>,
-    session_id: &str,
-) -> Option<Claims> {
+pub async fn refresh_session(state: &Arc<AppState>, session_id: &str) -> Option<Claims> {
     let lock = session_refresh_lock(session_id);
     let _refreshing = lock.lock().await;
 
@@ -366,15 +392,12 @@ pub async fn refresh_session(
     }
 
     match refresh_claims(&claims).await {
-        Ok(refreshed_claims) => {
+        Ok(mut refreshed_claims) => {
             // Only if the session is still there: the user may have signed out meanwhile.
             let mut sessions = state.sessions.write().await;
             let session = sessions.get_mut(session_id)?;
+            refreshed_claims.cookie_set_at = session.cookie_set_at;
             *session = refreshed_claims.clone();
-            drop(sessions);
-            if let Some(cookie_manager) = cookie_manager {
-                cookie_manager.add(build_session_cookie(session_id));
-            }
             Some(refreshed_claims)
         }
         Err(RefreshError::Rejected) => {
@@ -627,7 +650,7 @@ pub async fn callback(
     let id_token_verifier = verifying_client.id_token_verifier();
 
     let session_id = Uuid::new_v4().to_string();
-    let app_claims = claims_from_id_token(
+    let mut app_claims = claims_from_id_token(
         id_token_claims,
         token_response
             .refresh_token()
@@ -677,6 +700,7 @@ pub async fn callback(
         let mut sessions = state.sessions.write().await;
         let now = Utc::now().timestamp() as usize;
         sessions.retain(|_, claims| !claims.is_abandoned(now));
+        app_claims.cookie_set_at = now;
         sessions.insert(session_id.clone(), app_claims.clone());
     }
 
@@ -738,6 +762,7 @@ mod tests {
             refresh_token: None,
             iat,
             refresh_retry_at: 0,
+            cookie_set_at: 0,
         }
     }
 
@@ -825,10 +850,33 @@ mod tests {
     #[test]
     fn abandons_sessions_only_once_the_cookie_is_gone() {
         let now = Utc::now().timestamp() as usize;
+        let cookie_set_at = |cookie_set_at: usize| Claims {
+            cookie_set_at,
+            // Kept fresh by an open WebSocket: doesn't keep the cookie alive.
+            ..claims_expiring_at(now + 3600)
+        };
         // Expired an hour ago: the browser still has the cookie, the next request refreshes it.
-        assert!(!claims_expiring_at(now - 3600).is_abandoned(now));
-        assert!(!claims_expiring_at(now - SESSION_MAX_AGE_SECONDS).is_abandoned(now));
-        assert!(claims_expiring_at(now - SESSION_MAX_AGE_SECONDS - 1).is_abandoned(now));
+        assert!(
+            !Claims {
+                cookie_set_at: now - 7200,
+                ..claims_expiring_at(now - 3600)
+            }
+            .is_abandoned(now)
+        );
+        assert!(!cookie_set_at(now - SESSION_MAX_AGE_SECONDS).is_abandoned(now));
+        assert!(cookie_set_at(now - SESSION_MAX_AGE_SECONDS - 1).is_abandoned(now));
+    }
+
+    #[test]
+    fn renews_the_session_cookie_every_few_minutes() {
+        let now = Utc::now().timestamp() as usize;
+        let cookie_set_at = |cookie_set_at: usize| Claims {
+            cookie_set_at,
+            ..claims_expiring_at(now + 3600)
+        };
+        assert!(!cookie_set_at(now).cookie_renewal_due(now));
+        assert!(!cookie_set_at(now - SESSION_COOKIE_RENEWAL_SECONDS + 1).cookie_renewal_due(now));
+        assert!(cookie_set_at(now - SESSION_COOKIE_RENEWAL_SECONDS).cookie_renewal_due(now));
     }
 
     #[test]
