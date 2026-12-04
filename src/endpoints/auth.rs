@@ -259,9 +259,9 @@ impl From<VerifyError> for ArsaError {
     }
 }
 
-/// Verifies an ID token. When that fails with the cached keys, the provider may have rotated its
-/// signing keys, so it is verified once more with freshly fetched ones. Returns the client whose
-/// keys verified the token, too.
+/// Verifies an ID token. When its signature can't be verified with the cached keys, the provider
+/// may have rotated its signing keys, so it is verified once more with freshly fetched ones. Returns
+/// the client whose keys verified the token, too.
 async fn verify_id_token<N>(
     id_token: &KeycloakIdToken,
     nonce: N,
@@ -271,8 +271,10 @@ where
 {
     let client = oidc_client().await.map_err(VerifyError::Unavailable)?;
     let verified = id_token.claims(&client.id_token_verifier(), nonce);
-    if let Ok(claims) = verified {
-        return Ok((client, claims));
+    match verified {
+        Ok(claims) => return Ok((client, claims)),
+        Err(err) if !keys_may_be_outdated(&err) => return Err(VerifyError::Invalid(err)),
+        Err(_) => {}
     }
 
     forget_oidc_client();
@@ -281,6 +283,13 @@ where
         .claims(&client.id_token_verifier(), nonce)
         .map_err(VerifyError::Invalid)?;
     Ok((client, claims))
+}
+
+/// Whether fresh keys could make a failed verification pass. Other errors, e.g. an expired token,
+/// a wrong audience or nonce, fail with fresh keys too: fetching them would only throw away the
+/// cache that every other login and refresh uses.
+fn keys_may_be_outdated(err: &ClaimsVerificationError) -> bool {
+    matches!(err, ClaimsVerificationError::SignatureVerification(_))
 }
 
 async fn build_oidc_client() -> Result<KeycloakClient, ArsaError> {
@@ -935,6 +944,30 @@ mod tests {
             .map(|i| format!("state{i}"))
             .collect();
         assert_eq!(dropped, expected);
+    }
+
+    #[test]
+    fn fetches_fresh_keys_only_for_signature_errors() {
+        use openidconnect::SignatureVerificationError;
+
+        assert!(keys_may_be_outdated(
+            &ClaimsVerificationError::SignatureVerification(
+                SignatureVerificationError::NoMatchingKey
+            )
+        ));
+        assert!(keys_may_be_outdated(
+            &ClaimsVerificationError::SignatureVerification(
+                SignatureVerificationError::CryptoError("bad signature".to_string())
+            )
+        ));
+        for err in [
+            ClaimsVerificationError::Expired("expired".to_string()),
+            ClaimsVerificationError::InvalidAudience("audience".to_string()),
+            ClaimsVerificationError::InvalidIssuer("issuer".to_string()),
+            ClaimsVerificationError::InvalidNonce("nonce".to_string()),
+        ] {
+            assert!(!keys_may_be_outdated(&err), "{err:?}");
+        }
     }
 
     #[test]
