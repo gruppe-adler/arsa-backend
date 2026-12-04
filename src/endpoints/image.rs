@@ -494,7 +494,10 @@ pub async fn update_scenarios_from_branch(
         }
     });
 
-    Ok((StatusCode::ACCEPTED, AppJson(SuccessResponse { success: true })))
+    Ok((
+        StatusCode::ACCEPTED,
+        AppJson(SuccessResponse { success: true }),
+    ))
 }
 
 /// Branches with a scenario update in progress, so two updates of one branch can't race.
