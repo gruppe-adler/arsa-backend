@@ -107,7 +107,7 @@ pub async fn get_claims(
     let claims = sessions.get(&session_id)?.clone();
     drop(sessions);
 
-    if claims.needs_refresh(crate::endpoints::auth::SESSION_REFRESH_WINDOW_SECONDS) {
+    if claims.needs_refresh() {
         return crate::endpoints::auth::refresh_session(state, cookie_manager, &session_id).await;
     }
 

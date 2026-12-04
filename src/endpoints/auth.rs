@@ -59,6 +59,9 @@ pub struct Claims {
     picture: Option<String>,
     #[serde(skip)]
     refresh_token: Option<String>,
+    /// When the ID token was issued, to know how long the session's tokens last
+    #[serde(skip)]
+    iat: usize,
 }
 
 impl Claims {
@@ -73,9 +76,17 @@ impl Claims {
         self.sub.clone()
     }
 
-    pub fn needs_refresh(&self, refresh_window_seconds: usize) -> bool {
-        let now = Utc::now().timestamp() as usize;
-        self.exp <= now + refresh_window_seconds
+    /// Whether the session's tokens should be refreshed: once less than half their lifetime is
+    /// left, and `MAX_REFRESH_WINDOW_SECONDS` before they expire at the latest. A fixed window as
+    /// long as the lifetime (Keycloak's default is 5 minutes) would refresh on every request.
+    pub fn needs_refresh(&self) -> bool {
+        self.needs_refresh_at(Utc::now().timestamp() as usize)
+    }
+
+    fn needs_refresh_at(&self, now: usize) -> bool {
+        let lifetime = self.exp.saturating_sub(self.iat);
+        let window = (lifetime / 2).min(MAX_REFRESH_WINDOW_SECONDS);
+        self.exp <= now + window
     }
 
     /// Whether the browser can't have the session cookie anymore. The cookie is set again with
@@ -86,7 +97,8 @@ impl Claims {
     }
 }
 
-pub const SESSION_REFRESH_WINDOW_SECONDS: usize = 300;
+/// Tokens are refreshed this long before they expire at the latest.
+const MAX_REFRESH_WINDOW_SECONDS: usize = 300;
 /// How long the session cookie lasts. Every refresh sets it again.
 const SESSION_MAX_AGE_SECONDS: usize = 86400;
 /// How long a user has to sign in at the provider.
@@ -260,6 +272,7 @@ fn claims_from_id_token(
             .map(|username| username.to_string()),
         realm_access: id_token_claims.additional_claims().realm_access.clone(),
         exp: id_token_claims.expiration().timestamp() as usize,
+        iat: id_token_claims.issue_time().timestamp() as usize,
         picture: id_token_claims
             .picture()
             .and_then(|claim| claim.get(None))
@@ -287,7 +300,7 @@ pub async fn refresh_session(
 
     // Read the session only now: a request that waited for the lock may find it refreshed already.
     let claims = state.sessions.read().await.get(session_id)?.clone();
-    if !claims.needs_refresh(SESSION_REFRESH_WINDOW_SECONDS) {
+    if !claims.needs_refresh() {
         return Some(claims);
     }
 
@@ -585,35 +598,7 @@ pub async fn logout(
 mod tests {
     use super::*;
 
-    #[test]
-    fn marks_expired_tokens_for_refresh() {
-        let claims = Claims {
-            sub: "user".to_string(),
-            preferred_username: None,
-            realm_access: None,
-            exp: (Utc::now().timestamp() - 60) as usize,
-            picture: None,
-            refresh_token: None,
-        };
-
-        assert!(claims.needs_refresh(300));
-    }
-
-    #[test]
-    fn keeps_fresh_tokens_from_refresh() {
-        let claims = Claims {
-            sub: "user".to_string(),
-            preferred_username: None,
-            realm_access: None,
-            exp: (Utc::now().timestamp() + 3600) as usize,
-            picture: None,
-            refresh_token: None,
-        };
-
-        assert!(!claims.needs_refresh(300));
-    }
-
-    fn claims_expiring_at(exp: usize) -> Claims {
+    fn claims_issued(iat: usize, exp: usize) -> Claims {
         Claims {
             sub: "user".to_string(),
             preferred_username: None,
@@ -621,7 +606,42 @@ mod tests {
             exp,
             picture: None,
             refresh_token: None,
+            iat,
         }
+    }
+
+    fn claims_expiring_at(exp: usize) -> Claims {
+        claims_issued(exp - 300, exp)
+    }
+
+    #[test]
+    fn refreshes_expired_tokens() {
+        let now = Utc::now().timestamp() as usize;
+        assert!(claims_issued(now - 360, now - 60).needs_refresh());
+    }
+
+    #[test]
+    fn keeps_fresh_tokens_from_refresh() {
+        let now = Utc::now().timestamp() as usize;
+        assert!(!claims_issued(now, now + 3600).needs_refresh());
+    }
+
+    #[test]
+    fn refreshes_short_lived_tokens_halfway() {
+        // Keycloak's default: 5 minutes. A fixed 5-minute window would refresh them right away.
+        let issued = 1_000_000;
+        let claims = claims_issued(issued, issued + 300);
+        assert!(!claims.needs_refresh_at(issued));
+        assert!(!claims.needs_refresh_at(issued + 149));
+        assert!(claims.needs_refresh_at(issued + 150));
+    }
+
+    #[test]
+    fn refreshes_long_lived_tokens_five_minutes_before_they_expire() {
+        let issued = 1_000_000;
+        let claims = claims_issued(issued, issued + 3600);
+        assert!(!claims.needs_refresh_at(issued + 3600 - 301));
+        assert!(claims.needs_refresh_at(issued + 3600 - 300));
     }
 
     #[test]
@@ -676,12 +696,13 @@ mod tests {
 
     #[test]
     fn takes_roles_and_profile_from_the_id_token() {
-        let exp = Utc::now() + chrono::Duration::minutes(5);
+        let iat = Utc::now();
+        let exp = iat + chrono::Duration::minutes(5);
         let id_token_claims = KeycloakIdTokenClaims::new(
             IssuerUrl::new("https://sso.example.org/realms/test".to_string()).unwrap(),
             vec![Audience::new("arsa".to_string())],
             exp,
-            Utc::now(),
+            iat,
             StandardClaims::new(SubjectIdentifier::new("user".to_string()))
                 .set_preferred_username(Some(EndUserUsername::new("Renamed".to_string()))),
             KeycloakAdditionalClaims {
@@ -699,6 +720,7 @@ mod tests {
         assert!(claims.has_role("adler"));
         assert!(!claims.has_role("arsa-admin"));
         assert_eq!(claims.exp, exp.timestamp() as usize);
+        assert_eq!(claims.iat, iat.timestamp() as usize);
         assert_eq!(claims.refresh_token.as_deref(), Some("refresh"));
     }
 }
