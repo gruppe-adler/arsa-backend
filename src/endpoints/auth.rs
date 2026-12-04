@@ -144,6 +144,28 @@ async fn build_oidc_client() -> Result<KeycloakClient, ArsaError> {
     Ok(client)
 }
 
+type KeycloakIdTokenClaims = IdTokenClaims<KeycloakAdditionalClaims, core::CoreGenderClaim>;
+
+/// The session's claims from a verified ID token.
+fn claims_from_id_token(
+    id_token_claims: &KeycloakIdTokenClaims,
+    refresh_token: Option<String>,
+) -> Claims {
+    Claims {
+        sub: id_token_claims.subject().to_string(),
+        preferred_username: id_token_claims
+            .preferred_username()
+            .map(|username| username.to_string()),
+        realm_access: id_token_claims.additional_claims().realm_access.clone(),
+        exp: id_token_claims.expiration().timestamp() as usize,
+        picture: id_token_claims
+            .picture()
+            .and_then(|claim| claim.get(None))
+            .map(|url| url.as_str().to_string()),
+        refresh_token,
+    }
+}
+
 pub fn build_session_cookie(session_id: &str) -> Cookie<'static> {
     Cookie::new("session", session_id.to_string())
         .with_path("/")
@@ -176,22 +198,32 @@ pub async fn refresh_session(
         })
         .ok()?;
 
-    let new_exp = token_response
-        .expires_in()
-        .map(|duration| Utc::now().timestamp() as usize + duration.as_secs() as usize)
-        .unwrap_or(claims.exp);
+    // Take roles and profile from the refreshed ID token, not the old session: roles taken away
+    // in the identity provider then end the user's access at the next refresh. Without an ID
+    // token the roles can't be checked, so the session ends.
+    let Some(id_token) = token_response.extra_fields().id_token() else {
+        eprintln!("OIDC refresh returned no ID token, ending session");
+        return None;
+    };
+    // A refreshed ID token carries the nonce of the login or none at all, so it isn't checked.
+    let id_token_claims = id_token
+        .claims(&client.id_token_verifier(), |_: Option<&Nonce>| Ok(()))
+        .map_err(|err| {
+            eprintln!("Refreshed ID token is invalid: {err}");
+        })
+        .ok()?;
+    if id_token_claims.subject().as_str() != claims.sub {
+        eprintln!("Refreshed ID token is for another user, ending session");
+        return None;
+    }
 
-    let refreshed_claims = Claims {
-        sub: claims.sub.clone(),
-        preferred_username: claims.preferred_username.clone(),
-        realm_access: claims.realm_access.clone(),
-        exp: new_exp,
-        picture: claims.picture.clone(),
-        refresh_token: token_response
+    let refreshed_claims = claims_from_id_token(
+        id_token_claims,
+        token_response
             .refresh_token()
             .map(|token| token.secret().to_string())
             .or_else(|| claims.refresh_token.clone()),
-    };
+    );
 
     {
         let mut sessions = state.sessions.write().await;
@@ -289,27 +321,13 @@ pub async fn callback(
         .claims(&id_token_verifier, &nonce)
         .map_err(|err| ArsaError::UnknownError(err.to_string()))?;
 
-    let add = id_token_claims.additional_claims();
-
     let session_id = Uuid::new_v4().to_string();
-    let app_claims = Claims {
-        sub: id_token_claims.subject().to_string(),
-        // email: id_token_claims.email().map(|email| email.to_string()),
-        preferred_username: id_token_claims
-            .preferred_username()
-            .map(|username| username.to_string()),
-        realm_access: add.realm_access.clone().map(|realm_access| RealmAccess {
-            roles: realm_access.roles,
-        }),
-        exp: id_token_claims.expiration().timestamp() as usize,
-        picture: id_token_claims
-            .picture()
-            .and_then(|claim| claim.get(None))
-            .map(|url| url.as_str().to_string()),
-        refresh_token: token_response
+    let app_claims = claims_from_id_token(
+        id_token_claims,
+        token_response
             .refresh_token()
             .map(|token| token.secret().to_string()),
-    };
+    );
 
     let user = models::user::ActiveModel {
         id: Set(app_claims.sub.clone()),
@@ -435,5 +453,33 @@ mod tests {
         };
 
         assert!(!claims.needs_refresh(300));
+    }
+
+    #[test]
+    fn takes_roles_and_profile_from_the_id_token() {
+        let exp = Utc::now() + chrono::Duration::minutes(5);
+        let id_token_claims = KeycloakIdTokenClaims::new(
+            IssuerUrl::new("https://sso.example.org/realms/test".to_string()).unwrap(),
+            vec![Audience::new("arsa".to_string())],
+            exp,
+            Utc::now(),
+            StandardClaims::new(SubjectIdentifier::new("user".to_string()))
+                .set_preferred_username(Some(EndUserUsername::new("Renamed".to_string()))),
+            KeycloakAdditionalClaims {
+                realm_access: Some(RealmAccess {
+                    roles: vec!["adler".to_string()],
+                }),
+                resource_access: None,
+            },
+        );
+
+        let claims = claims_from_id_token(&id_token_claims, Some("refresh".to_string()));
+
+        assert_eq!(claims.get_user(), "user");
+        assert_eq!(claims.preferred_username.as_deref(), Some("Renamed"));
+        assert!(claims.has_role("adler"));
+        assert!(!claims.has_role("arsa-admin"));
+        assert_eq!(claims.exp, exp.timestamp() as usize);
+        assert_eq!(claims.refresh_token.as_deref(), Some("refresh"));
     }
 }
