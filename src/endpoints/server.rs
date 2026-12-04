@@ -43,9 +43,9 @@ use crate::{
     config::AppConfig,
     endpoints::port_group::{
         find_port_conflicts, not_a_port_group_error, port_conflict_error, ports_allowed,
-        require_allowed_ports, server_ports,
+        require_allowed_ports, server_host_ports,
     },
-    models::{self, log::LogAction, player, requests::*, responses::*},
+    models::{self, log::LogAction, player, port_group::PublishedPorts, requests::*, responses::*},
     server_query::LiveStatus,
     shared::{
         AppJson,
@@ -897,9 +897,11 @@ pub async fn start_server(
     if let Err(err) = state.docker.start_container(&container_name, None).await {
         // Something outside ARSA (or a server ARSA doesn't know is running) holds a port.
         if let Some(port) = port_in_use_error(&err) {
-            let ports = port.map_or_else(|| server_ports(&server.config).to_vec(), |p| vec![p]);
-            let conflicts = find_port_conflicts(&state, &server).await?;
-            return Err(port_conflict_error(&state, &server, conflicts, ports).await);
+            let published = PublishedPorts::current();
+            let ports =
+                port.map_or_else(|| server_host_ports(&server.config, published), |p| vec![p]);
+            let conflicts = find_port_conflicts(&state, &server, published).await?;
+            return Err(port_conflict_error(&state, &server, conflicts, ports, published).await);
         }
         return Err(err.into());
     }
@@ -1075,11 +1077,12 @@ async fn check_port_conflicts(
     state: &Arc<AppState>,
     server: &models::server::Model,
 ) -> Result<(), ArsaError> {
+    let published = PublishedPorts::current();
     if !ports_allowed(state, &server.config).await? {
-        return Err(not_a_port_group_error(state, server).await);
+        return Err(not_a_port_group_error(state, server, published).await);
     }
 
-    let conflicts = find_port_conflicts(state, server).await?;
+    let conflicts = find_port_conflicts(state, server, published).await?;
     if conflicts.is_empty() {
         return Ok(());
     }
@@ -1087,7 +1090,7 @@ async fn check_port_conflicts(
     let mut ports: Vec<u16> = conflicts.iter().flat_map(|c| c.ports.clone()).collect();
     ports.sort_unstable();
     ports.dedup();
-    Err(port_conflict_error(state, server, conflicts, ports).await)
+    Err(port_conflict_error(state, server, conflicts, ports, published).await)
 }
 
 /// Recognizes Docker's error for a host port that is already bound.
@@ -1805,14 +1808,17 @@ pub async fn create_server_container(
             host_port: Some(bind_port),
         }]),
     );
-    port_bindings.insert(
-        a2s_port_udp.clone(),
-        Some(vec![PortBinding {
-            host_ip: Some("0.0.0.0".to_string()),
-            host_port: Some(a2s_port),
-        }]),
-    );
-    // The backend reaches RCON over the server network, so the host only needs it for outside tools.
+    // The backend reaches A2S and RCON over the server network, so the host only needs them for
+    // outside tools: trackers like BattleMetrics for A2S, admin tools for RCON.
+    if AppConfig::get().publish_a2s {
+        port_bindings.insert(
+            a2s_port_udp.clone(),
+            Some(vec![PortBinding {
+                host_ip: Some("0.0.0.0".to_string()),
+                host_port: Some(a2s_port),
+            }]),
+        );
+    }
     if AppConfig::get().publish_rcon {
         port_bindings.insert(
             rcon_port_udp.clone(),

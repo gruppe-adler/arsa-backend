@@ -2,6 +2,8 @@ use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::config::AppConfig;
+
 /// Lowest game port a group may start at. ARS containers have no capabilities, so they can't
 /// bind privileged ports.
 pub const MIN_GAME_PORT: u16 = 1024;
@@ -22,6 +24,39 @@ pub struct Model {
     pub game_port: u16,
 }
 
+/// Which of a server's ports are published on the host. The game port always is; RCON and A2S
+/// only when `ARSA_PUBLISH_RCON` and `ARSA_PUBLISH_A2S` say so. The backend reaches both over
+/// the server network either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishedPorts {
+    pub rcon: bool,
+    pub a2s: bool,
+}
+
+impl PublishedPorts {
+    /// What this host publishes, from the config.
+    pub fn current() -> Self {
+        let config = AppConfig::get();
+        PublishedPorts {
+            rcon: config.publish_rcon,
+            a2s: config.publish_a2s,
+        }
+    }
+
+    /// The published ones of `[game, rcon, a2s]`, in that order.
+    pub fn filter(&self, [game, rcon, a2s]: [u16; 3]) -> Vec<u16> {
+        let mut ports = vec![game];
+        if self.rcon {
+            ports.push(rcon);
+        }
+        if self.a2s {
+            ports.push(a2s);
+        }
+        ports
+    }
+}
+
 impl Model {
     pub fn rcon_port(&self) -> u16 {
         self.game_port + 1
@@ -35,7 +70,13 @@ impl Model {
         [self.game_port, self.rcon_port(), self.a2s_port()]
     }
 
-    /// Two groups overlap when any of their three ports are the same.
+    /// The group's ports a server binds on the host.
+    pub fn host_ports(&self, published: PublishedPorts) -> Vec<u16> {
+        published.filter(self.ports())
+    }
+
+    /// Two groups overlap when any of their three ports are the same. Unpublished ports count too,
+    /// so groups stay apart when an admin publishes them later.
     pub fn overlaps(&self, game_port: u16) -> bool {
         self.game_port.abs_diff(game_port) < 3
     }
@@ -53,7 +94,7 @@ pub struct PortGroupRequest {
 
 #[cfg(test)]
 mod tests {
-    use super::Model;
+    use super::{Model, PublishedPorts};
 
     fn group(game_port: u16) -> Model {
         Model {
@@ -66,6 +107,16 @@ mod tests {
     #[test]
     fn ports_follow_game_port() {
         assert_eq!(group(2001).ports(), [2001, 2002, 2003]);
+    }
+
+    #[test]
+    fn host_ports_leave_out_unpublished_ones() {
+        let g = group(2001);
+        let published = |rcon, a2s| PublishedPorts { rcon, a2s };
+        assert_eq!(g.host_ports(published(true, true)), [2001, 2002, 2003]);
+        assert_eq!(g.host_ports(published(false, true)), [2001, 2003]);
+        assert_eq!(g.host_ports(published(true, false)), [2001, 2002]);
+        assert_eq!(g.host_ports(published(false, false)), [2001]);
     }
 
     #[test]

@@ -238,7 +238,8 @@ async fn main() -> anyhow::Result<()> {
 
     let port_group_routes = OpenApiRouter::new()
         .routes(routes!(get_port_groups, post_port_group))
-        .routes(routes!(put_port_group, delete_port_group));
+        .routes(routes!(put_port_group, delete_port_group))
+        .routes(routes!(get_published_ports));
 
     let settings_routes = OpenApiRouter::new().routes(routes!(get_settings, put_settings));
 

@@ -20,7 +20,7 @@ use crate::{
     models::{
         self,
         log::LogAction,
-        port_group::{MAX_GAME_PORT, MIN_GAME_PORT, PortGroupRequest},
+        port_group::{MAX_GAME_PORT, MIN_GAME_PORT, PortGroupRequest, PublishedPorts},
         responses::{
             ErrorResponse, PortConflict, PortConflictReason, PortConflictResponse, SuccessResponse,
         },
@@ -42,9 +42,16 @@ pub struct PortGroupIdParams {
     pub id: i32,
 }
 
-/// The host ports a server binds: game, RCON and A2S.
+/// The game, RCON and A2S ports of the config. A server is on a port group when these are the
+/// group's ports, whether they are published or not.
 pub fn server_ports(config: &ServerConfig) -> [u16; 3] {
     [config.bind_port, config.rcon.port, config.a2s.port]
+}
+
+/// The ports of the config the server binds on the host. Unpublished ones only exist inside its
+/// container, so they can't clash with other servers.
+pub fn server_host_ports(config: &ServerConfig, published: PublishedPorts) -> Vec<u16> {
+    published.filter(server_ports(config))
 }
 
 /// The host ports the server's container binds, or `None` when there is no such container.
@@ -78,6 +85,7 @@ fn host_ports(port_bindings: HashMap<String, Option<Vec<PortBinding>>>) -> Vec<u
 async fn running_servers_except(
     state: &Arc<AppState>,
     uuid: Uuid,
+    published: PublishedPorts,
 ) -> Result<Vec<(models::server::Model, Vec<u16>)>, ArsaError> {
     let servers = models::server::Entity::find()
         .filter(models::server::Column::IsRunning.eq(true))
@@ -89,21 +97,22 @@ async fn running_servers_except(
     for server in servers {
         let ports = match container_host_ports(state, server.uuid).await {
             Some(ports) => ports,
-            None => server_ports(&server.config).to_vec(),
+            None => server_host_ports(&server.config, published),
         };
         running.push((server, ports));
     }
     Ok(running)
 }
 
-/// Port groups whose ports no running server (other than `uuid`) uses and that contain none of
-/// the `taken` ports.
+/// Port groups whose published ports no running server (other than `uuid`) uses and that contain
+/// none of the `taken` ports.
 pub async fn free_port_groups(
     state: &Arc<AppState>,
     uuid: Uuid,
     taken: &[u16],
+    published: PublishedPorts,
 ) -> Result<Vec<models::port_group::Model>, ArsaError> {
-    let mut used: Vec<u16> = running_servers_except(state, uuid)
+    let mut used: Vec<u16> = running_servers_except(state, uuid, published)
         .await?
         .into_iter()
         .flat_map(|(_, ports)| ports)
@@ -113,18 +122,24 @@ pub async fn free_port_groups(
     Ok(all_port_groups(state)
         .await?
         .into_iter()
-        .filter(|group| group.ports().iter().all(|port| !used.contains(port)))
+        .filter(|group| {
+            group
+                .host_ports(published)
+                .iter()
+                .all(|port| !used.contains(port))
+        })
         .collect())
 }
 
-/// Running servers that share at least one port with `server`.
+/// Running servers that share at least one published port with `server`.
 pub async fn find_port_conflicts(
     state: &Arc<AppState>,
     server: &models::server::Model,
+    published: PublishedPorts,
 ) -> Result<Vec<PortConflict>, ArsaError> {
-    let ports = server_ports(&server.config);
+    let ports = server_host_ports(&server.config, published);
 
-    Ok(running_servers_except(state, server.uuid)
+    Ok(running_servers_except(state, server.uuid, published)
         .await?
         .into_iter()
         .filter_map(|(other, other_ports)| {
@@ -179,12 +194,13 @@ pub async fn require_allowed_ports(
 pub async fn not_a_port_group_error(
     state: &Arc<AppState>,
     server: &models::server::Model,
+    published: PublishedPorts,
 ) -> ArsaError {
-    match free_port_groups(state, server.uuid, &[]).await {
+    match free_port_groups(state, server.uuid, &[], published).await {
         Ok(free_port_groups) => ArsaError::PortConflict(PortConflictResponse {
             reason: PortConflictReason::NotAPortGroup,
             message: PORT_GROUPS_ONLY_MESSAGE.to_string(),
-            ports: server_ports(&server.config).to_vec(),
+            ports: server_host_ports(&server.config, published),
             conflicts: vec![],
             free_port_groups,
         }),
@@ -198,6 +214,7 @@ pub async fn port_conflict_error(
     server: &models::server::Model,
     conflicts: Vec<PortConflict>,
     ports: Vec<u16>,
+    published: PublishedPorts,
 ) -> ArsaError {
     let message = if conflicts.is_empty() {
         format!(
@@ -221,7 +238,7 @@ pub async fn port_conflict_error(
 
     // Leave out groups with a taken port. When something outside ARSA holds the ports, no running
     // server uses them, so this is what keeps the server's own group from being offered.
-    match free_port_groups(state, server.uuid, &ports).await {
+    match free_port_groups(state, server.uuid, &ports, published).await {
         Ok(free_port_groups) => ArsaError::PortConflict(PortConflictResponse {
             reason: PortConflictReason::PortsInUse,
             message,
@@ -296,6 +313,18 @@ async fn validate(
     }
 
     Ok(name)
+}
+
+#[utoipa::path(
+    get,
+    tag = "port-group",
+    path = "/port-groups/published",
+    responses(
+        (status = OK, description = "Which ports of a port group are published on the host. The game port always is.", body = PublishedPorts)
+    )
+)]
+pub async fn get_published_ports() -> AppJson<PublishedPorts> {
+    AppJson(PublishedPorts::current())
 }
 
 #[utoipa::path(
@@ -480,6 +509,11 @@ mod tests {
     use super::*;
     use crate::test_support::{add_server, state};
 
+    const ALL: PublishedPorts = PublishedPorts {
+        rcon: true,
+        a2s: true,
+    };
+
     async fn add_group(
         state: &Arc<AppState>,
         name: &str,
@@ -521,7 +555,7 @@ mod tests {
         let me = add_server(&state, "me", 2001, false).await;
 
         // Something outside ARSA holds A's RCON port: A must not be offered to switch to.
-        let free: Vec<String> = free_port_groups(&state, me.uuid, &[2002])
+        let free: Vec<String> = free_port_groups(&state, me.uuid, &[2002], ALL)
             .await
             .unwrap()
             .into_iter()
@@ -530,7 +564,7 @@ mod tests {
         assert_eq!(free, ["B"]);
 
         let ArsaError::PortConflict(conflict) =
-            port_conflict_error(&state, &me, vec![], vec![2002]).await
+            port_conflict_error(&state, &me, vec![], vec![2002], ALL).await
         else {
             panic!("expected a port conflict");
         };
@@ -602,7 +636,7 @@ mod tests {
         add_server(&state, "running elsewhere", 2010, true).await;
         let me = add_server(&state, "me", 2001, false).await;
 
-        let mut conflicts = find_port_conflicts(&state, &me).await.unwrap();
+        let mut conflicts = find_port_conflicts(&state, &me, ALL).await.unwrap();
         conflicts.sort_by(|a, b| a.name.cmp(&b.name));
         let summary: Vec<(String, Vec<u16>)> =
             conflicts.into_iter().map(|c| (c.name, c.ports)).collect();
@@ -627,13 +661,59 @@ mod tests {
         add_server(&state, "custom", 2008, true).await;
         let me = add_server(&state, "me", 2001, false).await;
 
-        let free: Vec<String> = free_port_groups(&state, me.uuid, &[])
+        let free: Vec<String> = free_port_groups(&state, me.uuid, &[], ALL)
             .await
             .unwrap()
             .into_iter()
             .map(|g| g.name)
             .collect();
         assert_eq!(free, ["B"]);
+    }
+
+    #[tokio::test]
+    async fn unpublished_ports_dont_conflict() {
+        let state = state().await;
+        add_group(&state, "A", 2001).await;
+        add_group(&state, "B", 2004).await;
+        // Custom ports: its game port is B's RCON port, its RCON port is B's A2S port.
+        add_server(&state, "custom", 2005, true).await;
+        let me = add_server(&state, "me", 2004, false).await;
+        let game_only = PublishedPorts {
+            rcon: false,
+            a2s: false,
+        };
+        let no_rcon = PublishedPorts {
+            rcon: false,
+            a2s: true,
+        };
+
+        // Only the game ports are on the host, and 2005 isn't B's game port.
+        assert!(
+            find_port_conflicts(&state, &me, game_only)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let free = |published| {
+            let state = state.clone();
+            async move {
+                free_port_groups(&state, me.uuid, &[], published)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|g| g.name)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(free(game_only).await, ["A", "B"]);
+
+        // With A2S published, the custom server binds 2005 and 2007, and B needs 2004 and 2006.
+        assert_eq!(free(no_rcon).await, ["A", "B"]);
+
+        // With everything published, the custom server holds B's RCON and A2S ports.
+        assert_eq!(free(ALL).await, ["A"]);
+        let conflicts = find_port_conflicts(&state, &me, ALL).await.unwrap();
+        assert_eq!(conflicts[0].ports, [2005, 2006]);
     }
 
     async fn set_port_groups_only(state: &Arc<AppState>, on: bool) {
@@ -668,7 +748,7 @@ mod tests {
         almost.a2s.port += 1;
         assert!(!ports_allowed(&state, &almost).await.unwrap());
 
-        let ArsaError::PortConflict(conflict) = not_a_port_group_error(&state, &custom).await
+        let ArsaError::PortConflict(conflict) = not_a_port_group_error(&state, &custom, ALL).await
         else {
             panic!("expected a port conflict");
         };
