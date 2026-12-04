@@ -96,7 +96,6 @@ pub struct AppState {
     pub watchers: tokio::sync::RwLock<
         std::collections::HashMap<uuid::Uuid, tokio_util::sync::CancellationToken>,
     >,
-    pub oauth_states: tokio::sync::RwLock<HashMap<String, OidcAuthState>>,
     pub sessions: tokio::sync::RwLock<HashMap<String, Claims>>,
     /// A2S pollers of running servers
     pub pollers: tokio::sync::RwLock<HashMap<uuid::Uuid, CancellationToken>>,
@@ -260,7 +259,6 @@ async fn main() -> anyhow::Result<()> {
         docker,
         watchers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
         sessions: tokio::sync::RwLock::new(HashMap::new()),
-        oauth_states: RwLock::new(HashMap::new()),
         pollers: RwLock::new(HashMap::new()),
         live: RwLock::new(HashMap::new()),
         rcon: RwLock::new(HashMap::new()),

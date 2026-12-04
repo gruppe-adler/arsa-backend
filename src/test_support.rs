@@ -54,7 +54,6 @@ pub async fn state() -> Arc<AppState> {
         channel: broadcast::channel(4).0,
         docker: bollard::Docker::connect_with_defaults().unwrap(),
         watchers: RwLock::new(HashMap::new()),
-        oauth_states: RwLock::new(HashMap::new()),
         sessions: RwLock::new(HashMap::new()),
         pollers: RwLock::new(HashMap::new()),
         live: RwLock::new(HashMap::new()),

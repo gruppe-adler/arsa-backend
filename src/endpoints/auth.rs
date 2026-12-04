@@ -103,9 +103,6 @@ const MAX_REFRESH_WINDOW_SECONDS: usize = 300;
 const SESSION_MAX_AGE_SECONDS: usize = 86400;
 /// How long a user has to sign in at the provider.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
-/// Logins in progress that are kept at most. `/login` needs no session, so this keeps anyone from
-/// filling memory with logins they never finish.
-const MAX_PENDING_LOGINS: usize = 1000;
 /// How long the provider's discovery document and keys are used before they are fetched again.
 const OIDC_CLIENT_MAX_AGE: Duration = Duration::from_secs(3600);
 
@@ -417,27 +414,56 @@ pub struct CallbackQuery {
     pub state: Option<String>,
 }
 
-pub struct OidcAuthState {
+/// A login in progress. It is kept in a cookie in the browser that started it, not in the backend:
+/// `/login` needs no session, so anything kept in the backend could be filled up or pushed out by
+/// anyone. The cookie also ties the login to that browser, so a callback link from someone else's
+/// login doesn't sign the user in to their account.
+#[derive(Debug, PartialEq)]
+struct PendingLogin {
     pkce_verifier: String,
     nonce: String,
-    started: Instant,
 }
 
-/// Drops logins older than `LOGIN_TIMEOUT`, and the oldest ones while there are
-/// `MAX_PENDING_LOGINS` or more, to make room for one more.
-fn prune_pending_logins(pending: &mut HashMap<String, OidcAuthState>, now: Instant) {
-    pending.retain(|_, login| now.saturating_duration_since(login.started) < LOGIN_TIMEOUT);
+impl PendingLogin {
+    /// One cookie per login, so logins started in several tabs don't replace each other.
+    /// `__Host-` keeps other subdomains from setting it.
+    fn cookie_name(csrf_state: &str) -> String {
+        format!("__Host-arsa-login-{csrf_state}")
+    }
 
-    if pending.len() >= MAX_PENDING_LOGINS {
-        let mut by_age: Vec<(Instant, String)> = pending
-            .iter()
-            .map(|(csrf, login)| (login.started, csrf.clone()))
-            .collect();
-        by_age.sort_unstable();
-        let excess = pending.len() + 1 - MAX_PENDING_LOGINS;
-        for (_, csrf) in by_age.into_iter().take(excess) {
-            pending.remove(&csrf);
+    /// Lax: the callback is a top-level navigation from the provider, which a Lax cookie is sent
+    /// with. The browser drops it once `LOGIN_TIMEOUT` is over.
+    fn cookie(&self, csrf_state: &str) -> Cookie<'static> {
+        Self::login_cookie(csrf_state, self.to_cookie_value(), LOGIN_TIMEOUT)
+    }
+
+    fn removal_cookie(csrf_state: &str) -> Cookie<'static> {
+        Self::login_cookie(csrf_state, String::new(), Duration::ZERO)
+    }
+
+    fn login_cookie(csrf_state: &str, value: String, max_age: Duration) -> Cookie<'static> {
+        Cookie::new(Self::cookie_name(csrf_state), value)
+            .with_path("/")
+            .with_http_only(true)
+            .with_same_site(SameSite::Lax)
+            .with_secure(true)
+            .with_max_age(max_age)
+    }
+
+    /// Both are URL-safe base64, so `.` separates them.
+    fn to_cookie_value(&self) -> String {
+        format!("{}.{}", self.pkce_verifier, self.nonce)
+    }
+
+    fn from_cookie_value(value: &str) -> Option<Self> {
+        let (pkce_verifier, nonce) = value.split_once('.')?;
+        if pkce_verifier.is_empty() || nonce.is_empty() {
+            return None;
         }
+        Some(Self {
+            pkce_verifier: pkce_verifier.to_string(),
+            nonce: nonce.to_string(),
+        })
     }
 }
 
@@ -447,7 +473,7 @@ fn prune_pending_logins(pending: &mut HashMap<String, OidcAuthState>, now: Insta
     path = "/login",
     responses((status = SEE_OTHER, description = "Redirect to the configured OpenID provider"))
 )]
-pub async fn login(State(state): State<Arc<AppState>>) -> Result<Redirect, ArsaError> {
+pub async fn login(cookie_manager: CookieManager) -> Result<Redirect, ArsaError> {
     let client = oidc_client().await?;
     let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
 
@@ -462,18 +488,11 @@ pub async fn login(State(state): State<Arc<AppState>>) -> Result<Redirect, ArsaE
         .set_pkce_challenge(pkce_challenge)
         .url();
 
-    {
-        let mut oauth_states = state.oauth_states.write().await;
-        prune_pending_logins(&mut oauth_states, Instant::now());
-        oauth_states.insert(
-            csrf_token.secret().to_string(),
-            OidcAuthState {
-                pkce_verifier: pkce_verifier.secret().to_string(),
-                nonce: nonce.secret().to_string(),
-                started: Instant::now(),
-            },
-        );
-    }
+    let pending_login = PendingLogin {
+        pkce_verifier: pkce_verifier.secret().to_string(),
+        nonce: nonce.secret().to_string(),
+    };
+    cookie_manager.add(pending_login.cookie(csrf_token.secret()));
 
     Ok(Redirect::to(auth_url.as_str()))
 }
@@ -486,17 +505,19 @@ pub async fn login(State(state): State<Arc<AppState>>) -> Result<Redirect, ArsaE
 )]
 pub async fn callback(
     State(state): State<Arc<AppState>>,
+    cookie_manager: CookieManager,
     Query(query): Query<CallbackQuery>,
 ) -> Result<Response, ArsaError> {
     let code = query.code.ok_or(ArsaError::BadRequest)?;
     let csrf_state = query.state.ok_or(ArsaError::BadRequest)?;
 
-    let auth_state = {
-        let mut oauth_states = state.oauth_states.write().await;
-        oauth_states.remove(&csrf_state)
-    }
-    .filter(|login| login.started.elapsed() < LOGIN_TIMEOUT)
-    .ok_or(ArsaError::BadRequest)?;
+    // Missing when this browser didn't start the login, or it timed out.
+    let auth_state = cookie_manager
+        .get(&PendingLogin::cookie_name(&csrf_state))
+        .and_then(|cookie| PendingLogin::from_cookie_value(cookie.value()))
+        .ok_or(ArsaError::BadRequest)?;
+    // A login can be finished once.
+    cookie_manager.add(PendingLogin::removal_cookie(&csrf_state));
 
     let client = oidc_client().await?;
 
@@ -679,45 +700,48 @@ mod tests {
         assert!(claims_expiring_at(now - SESSION_MAX_AGE_SECONDS - 1).is_abandoned(now));
     }
 
-    fn pending_login(started: Instant) -> OidcAuthState {
-        OidcAuthState {
-            pkce_verifier: String::new(),
-            nonce: String::new(),
-            started,
+    #[test]
+    fn keeps_a_pending_login_in_a_cookie() {
+        let pkce_verifier = PkceCodeChallenge::new_random_sha256().1;
+        let login = PendingLogin {
+            pkce_verifier: pkce_verifier.secret().to_string(),
+            nonce: Nonce::new_random().secret().to_string(),
+        };
+        let csrf_state = CsrfToken::new_random();
+
+        let cookie = login.cookie(csrf_state.secret());
+
+        assert_eq!(
+            cookie.name(),
+            format!("__Host-arsa-login-{}", csrf_state.secret())
+        );
+        assert_eq!(PendingLogin::from_cookie_value(cookie.value()), Some(login));
+        let header = cookie.to_string();
+        for attribute in [
+            "Path=/",
+            "HttpOnly",
+            "Secure",
+            "SameSite=Lax",
+            "Max-Age=600",
+        ] {
+            assert!(header.contains(attribute), "{header} lacks {attribute}");
         }
     }
 
     #[test]
-    fn drops_logins_that_timed_out() {
-        let start = Instant::now();
-        let mut pending = HashMap::from([
-            ("stale".to_string(), pending_login(start)),
-            ("fresh".to_string(), pending_login(start + LOGIN_TIMEOUT)),
-        ]);
-
-        prune_pending_logins(
-            &mut pending,
-            start + LOGIN_TIMEOUT + Duration::from_secs(60),
-        );
-
-        assert_eq!(pending.keys().collect::<Vec<_>>(), ["fresh"]);
+    fn removes_a_finished_login_cookie() {
+        let header = PendingLogin::removal_cookie("state").to_string();
+        assert!(header.starts_with("__Host-arsa-login-state=;"), "{header}");
+        assert!(header.contains("Max-Age=0"), "{header}");
+        assert!(header.contains("Path=/"), "{header}");
+        assert!(header.contains("Secure"), "{header}");
     }
 
     #[test]
-    fn keeps_room_for_one_more_login_by_dropping_the_oldest() {
-        // Login `i` started `MAX_PENDING_LOGINS - i` ms after `start`, so the last one is the oldest.
-        let start = Instant::now();
-        let mut pending: HashMap<String, OidcAuthState> = (0..MAX_PENDING_LOGINS)
-            .map(|i| {
-                let started = start + Duration::from_millis((MAX_PENDING_LOGINS - i) as u64);
-                (i.to_string(), pending_login(started))
-            })
-            .collect();
-
-        prune_pending_logins(&mut pending, start + Duration::from_secs(5));
-
-        assert_eq!(pending.len(), MAX_PENDING_LOGINS - 1);
-        assert!(!pending.contains_key(&(MAX_PENDING_LOGINS - 1).to_string()));
+    fn rejects_malformed_login_cookies() {
+        for value in ["", "verifier", "verifier.", ".nonce"] {
+            assert_eq!(PendingLogin::from_cookie_value(value), None, "{value:?}");
+        }
     }
 
     #[tokio::test]
@@ -738,6 +762,7 @@ mod tests {
         let locks = REFRESH_LOCKS.lock().unwrap();
         assert!(!locks.contains_key("refresh-lock-gone"));
     }
+
     #[test]
     fn takes_roles_and_profile_from_the_id_token() {
         let iat = Utc::now();
