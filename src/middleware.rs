@@ -3,7 +3,10 @@ use std::sync::Arc;
 use crate::{AppState, config::AppConfig};
 use axum::{
     body::Body,
-    http::{Request, StatusCode},
+    http::{
+        HeaderMap, HeaderValue, Request, StatusCode,
+        header::{HOST, ORIGIN, UPGRADE},
+    },
     middleware::Next,
     response::Response,
 };
@@ -38,6 +41,60 @@ pub async fn auth_middleware(mut req: Request<Body>, next: Next) -> Result<Respo
     Ok(next.run(req).await)
 }
 
+/// Rejects requests from other sites that could change something or open the WebSocket.
+///
+/// The session cookie is `SameSite=None`, so the browser sends it along with requests that other
+/// sites trigger. CORS only keeps them from reading the answer: a form posted from another site
+/// still runs, and WebSockets aren't covered by CORS at all. Browsers send `Origin` with both, so
+/// only the frontend's origins (`ARSA_ALLOWED_ORIGINS`) and the backend's own are let through.
+/// Requests without `Origin` don't come from a page in a browser, and pass.
+pub async fn origin_middleware(req: Request<Body>, next: Next) -> Result<Response, StatusCode> {
+    let headers = req.headers();
+    let needs_check = !req.method().is_safe() || is_websocket_upgrade(headers);
+
+    if needs_check
+        && !origin_allowed(
+            headers.get(ORIGIN),
+            headers.get(HOST),
+            &AppConfig::get().allowed_origins,
+        )
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    Ok(next.run(req).await)
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get(UPGRADE)
+        .is_some_and(|upgrade| upgrade.as_bytes().eq_ignore_ascii_case(b"websocket"))
+}
+
+fn origin_allowed(
+    origin: Option<&HeaderValue>,
+    host: Option<&HeaderValue>,
+    allowed_origins: &[HeaderValue],
+) -> bool {
+    let Some(origin) = origin else {
+        return true;
+    };
+    if allowed_origins.contains(origin) {
+        return true;
+    }
+
+    // Same origin, e.g. the Swagger UI the backend serves itself.
+    let origin_host = origin.to_str().ok().and_then(|origin| {
+        origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+    });
+    match (origin_host, host.and_then(|host| host.to_str().ok())) {
+        (Some(origin_host), Some(host)) => origin_host.eq_ignore_ascii_case(host),
+        _ => false,
+    }
+}
+
 pub async fn get_claims(
     state: &Arc<AppState>,
     cookie_manager: &CookieManager,
@@ -55,4 +112,70 @@ pub async fn get_claims(
     }
 
     Some(claims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value(s: &str) -> HeaderValue {
+        HeaderValue::from_str(s).unwrap()
+    }
+
+    fn allowed(origin: Option<&str>, host: Option<&str>) -> bool {
+        let allowed_origins = [value("https://arsa.example.org")];
+        origin_allowed(
+            origin.map(value).as_ref(),
+            host.map(value).as_ref(),
+            &allowed_origins,
+        )
+    }
+
+    #[test]
+    fn lets_the_frontend_through() {
+        assert!(allowed(
+            Some("https://arsa.example.org"),
+            Some("api.arsa.example.org")
+        ));
+    }
+
+    #[test]
+    fn lets_requests_without_origin_through() {
+        assert!(allowed(None, Some("api.arsa.example.org")));
+    }
+
+    #[test]
+    fn lets_the_backends_own_origin_through() {
+        assert!(allowed(
+            Some("https://api.arsa.example.org"),
+            Some("api.arsa.example.org")
+        ));
+        assert!(allowed(
+            Some("http://localhost:3000"),
+            Some("localhost:3000")
+        ));
+    }
+
+    #[test]
+    fn rejects_other_sites() {
+        assert!(!allowed(
+            Some("https://evil.example.com"),
+            Some("api.arsa.example.org")
+        ));
+        assert!(!allowed(Some("null"), Some("api.arsa.example.org")));
+        assert!(!allowed(Some("https://evil.example.com"), None));
+        // Same host name, other port
+        assert!(!allowed(
+            Some("http://localhost:8000"),
+            Some("localhost:3000")
+        ));
+    }
+
+    #[test]
+    fn recognizes_websocket_upgrades() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_websocket_upgrade(&headers));
+        headers.insert(UPGRADE, value("WebSocket"));
+        assert!(is_websocket_upgrade(&headers));
+    }
 }

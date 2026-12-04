@@ -47,7 +47,7 @@ use crate::{
         auth::*, defaults::*, image::*, log::*, port_group::*, rcon::*, server::*, settings::*,
         workshop::*,
     },
-    middleware::{auth_middleware, get_claims},
+    middleware::{auth_middleware, get_claims, origin_middleware},
     models::{
         requests::EditProfileFileRequest,
         responses::{LogType, ProfileFileListResponse},
@@ -289,6 +289,8 @@ async fn main() -> anyhow::Result<()> {
                 .routes(routes!(callback))
                 .routes(routes!(logout)),
         )
+        // Inside the CORS layer, so preflights are still answered and rejections carry CORS headers.
+        .layer(axum::middleware::from_fn(origin_middleware))
         .layer(cors_layer)
         .layer(CookieLayer::strict())
         .with_state(app_state.clone())
