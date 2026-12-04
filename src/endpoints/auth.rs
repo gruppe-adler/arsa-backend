@@ -62,6 +62,9 @@ pub struct Claims {
     /// When the ID token was issued, to know how long the session's tokens last
     #[serde(skip)]
     iat: usize,
+    /// When to try again after the provider couldn't be reached for a refresh
+    #[serde(skip)]
+    refresh_retry_at: usize,
 }
 
 impl Claims {
@@ -89,6 +92,11 @@ impl Claims {
         self.exp <= now + window
     }
 
+    /// The claims, as long as the tokens haven't expired.
+    fn unexpired_at(self, now: usize) -> Option<Self> {
+        (now < self.exp).then_some(self)
+    }
+
     /// Whether the browser can't have the session cookie anymore. The cookie is set again with
     /// every refresh, which moves `exp` past the time it was set, so it is gone
     /// `SESSION_MAX_AGE_SECONDS` after `exp` at the latest.
@@ -99,6 +107,9 @@ impl Claims {
 
 /// Tokens are refreshed this long before they expire at the latest.
 const MAX_REFRESH_WINDOW_SECONDS: usize = 300;
+/// How long a session waits before it tries to refresh again when the provider couldn't be reached.
+/// Without it, every request of the session would wait for the provider's timeout in turn.
+const REFRESH_RETRY_SECONDS: usize = 30;
 /// How long the session cookie lasts. Every refresh sets it again.
 const SESSION_MAX_AGE_SECONDS: usize = 86400;
 /// How long a user has to sign in at the provider.
@@ -300,6 +311,7 @@ fn claims_from_id_token(
             .and_then(|claim| claim.get(None))
             .map(|url| url.as_str().to_string()),
         refresh_token,
+        refresh_retry_at: 0,
     }
 }
 
@@ -313,6 +325,9 @@ pub fn build_session_cookie(session_id: &str) -> Cookie<'static> {
 }
 
 /// Refreshes the session's tokens. `None` when the user has to sign in again.
+///
+/// When the provider can't be reached, the session keeps its tokens until they expire: refreshing
+/// starts well before that, so a short outage doesn't sign anyone out.
 pub async fn refresh_session(
     state: &Arc<AppState>,
     cookie_manager: &CookieManager,
@@ -323,8 +338,12 @@ pub async fn refresh_session(
 
     // Read the session only now: a request that waited for the lock may find it refreshed already.
     let claims = state.sessions.read().await.get(session_id)?.clone();
-    if !claims.needs_refresh() {
+    let now = Utc::now().timestamp() as usize;
+    if !claims.needs_refresh_at(now) {
         return Some(claims);
+    }
+    if now < claims.refresh_retry_at {
+        return claims.unexpired_at(now);
     }
 
     match refresh_claims(&claims).await {
@@ -342,8 +361,13 @@ pub async fn refresh_session(
             state.sessions.write().await.remove(session_id);
             None
         }
-        // The provider may be back for the next request.
-        Err(RefreshError::Unavailable) => None,
+        // The provider may be back in a bit.
+        Err(RefreshError::Unavailable) => {
+            if let Some(session) = state.sessions.write().await.get_mut(session_id) {
+                session.refresh_retry_at = now + REFRESH_RETRY_SECONDS;
+            }
+            claims.unexpired_at(now)
+        }
     }
 }
 
@@ -654,6 +678,7 @@ mod tests {
             picture: None,
             refresh_token: None,
             iat,
+            refresh_retry_at: 0,
         }
     }
 
@@ -689,6 +714,13 @@ mod tests {
         let claims = claims_issued(issued, issued + 3600);
         assert!(!claims.needs_refresh_at(issued + 3600 - 301));
         assert!(claims.needs_refresh_at(issued + 3600 - 300));
+    }
+
+    #[test]
+    fn keeps_using_tokens_until_they_expire() {
+        let claims = claims_issued(1_000_000, 1_000_300);
+        assert!(claims.clone().unexpired_at(1_000_299).is_some());
+        assert!(claims.clone().unexpired_at(1_000_300).is_none());
     }
 
     #[test]
