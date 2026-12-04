@@ -47,7 +47,8 @@ pub async fn auth_middleware(mut req: Request<Body>, next: Next) -> Result<Respo
 /// sites trigger. CORS only keeps them from reading the answer: a form posted from another site
 /// still runs, and WebSockets aren't covered by CORS at all. Browsers send `Origin` with both, so
 /// only the frontend's origins (`ARSA_ALLOWED_ORIGINS`) and the backend's own are let through. The
-/// backend's own is the origin of `ARSA_OIDC_CALLBACK_URI`, or the request's `Host`.
+/// backend's own is the origin of `ARSA_OIDC_CALLBACK_URI`, or the request's `Host` with that
+/// origin's scheme.
 /// Requests without `Origin` don't come from a page in a browser, and pass.
 pub async fn origin_middleware(req: Request<Body>, next: Next) -> Result<Response, StatusCode> {
     let headers = req.headers();
@@ -87,11 +88,17 @@ fn origin_allowed(
         return true;
     }
 
-    // Same origin, e.g. the Swagger UI the backend serves itself.
+    // Same origin, e.g. the Swagger UI the backend serves itself. `Host` carries no scheme, so the
+    // backend's own scheme is taken from `ARSA_OIDC_CALLBACK_URI`: otherwise a page served over
+    // plain http on the backend's host name would pass for an https backend.
+    let scheme = backend_origin
+        .and_then(|origin| origin.to_str().ok())
+        .and_then(|origin| origin.split_once("://"))
+        .map_or("https", |(scheme, _)| scheme);
     let origin_host = origin.to_str().ok().and_then(|origin| {
         origin
-            .strip_prefix("https://")
-            .or_else(|| origin.strip_prefix("http://"))
+            .strip_prefix(scheme)
+            .and_then(|origin| origin.strip_prefix("://"))
     });
     match (origin_host, host.and_then(|host| host.to_str().ok())) {
         (Some(origin_host), Some(host)) => origin_host.eq_ignore_ascii_case(host),
@@ -134,12 +141,16 @@ mod tests {
     }
 
     fn allowed(origin: Option<&str>, host: Option<&str>) -> bool {
+        allowed_with_backend(origin, host, "https://api.arsa.example.org")
+    }
+
+    fn allowed_with_backend(origin: Option<&str>, host: Option<&str>, backend: &str) -> bool {
         let allowed_origins = [value("https://arsa.example.org")];
         origin_allowed(
             origin.map(value).as_ref(),
             host.map(value).as_ref(),
             &allowed_origins,
-            Some(&value("https://api.arsa.example.org")),
+            Some(&value(backend)),
         )
     }
 
@@ -162,9 +173,37 @@ mod tests {
             Some("https://api.arsa.example.org"),
             Some("api.arsa.example.org")
         ));
+        // Another host name for the backend, e.g. its address on the local network
         assert!(allowed(
+            Some("https://10.0.0.5:3000"),
+            Some("10.0.0.5:3000")
+        ));
+        assert!(allowed_with_backend(
             Some("http://localhost:3000"),
-            Some("localhost:3000")
+            Some("localhost:3000"),
+            "http://localhost:3000"
+        ));
+        assert!(allowed_with_backend(
+            Some("http://127.0.0.1:3000"),
+            Some("127.0.0.1:3000"),
+            "http://localhost:3000"
+        ));
+    }
+
+    #[test]
+    fn rejects_the_backends_host_with_another_scheme() {
+        assert!(!allowed(
+            Some("http://api.arsa.example.org"),
+            Some("api.arsa.example.org")
+        ));
+        assert!(!allowed(
+            Some("http://10.0.0.5:3000"),
+            Some("10.0.0.5:3000")
+        ));
+        assert!(!allowed_with_backend(
+            Some("https://localhost:3000"),
+            Some("localhost:3000"),
+            "http://localhost:3000"
         ));
     }
 
