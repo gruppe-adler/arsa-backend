@@ -363,11 +363,11 @@ pub async fn refresh_session(
 
     match refresh_claims(&claims).await {
         Ok(refreshed_claims) => {
-            state
-                .sessions
-                .write()
-                .await
-                .insert(session_id.to_string(), refreshed_claims.clone());
+            // Only if the session is still there: the user may have signed out meanwhile.
+            let mut sessions = state.sessions.write().await;
+            let session = sessions.get_mut(session_id)?;
+            *session = refreshed_claims.clone();
+            drop(sessions);
             cookie_manager.add(build_session_cookie(session_id));
             Some(refreshed_claims)
         }
@@ -378,9 +378,12 @@ pub async fn refresh_session(
         }
         // The provider may be back in a bit.
         Err(RefreshError::Unavailable(new_refresh_token)) => {
-            if let Some(session) = state.sessions.write().await.get_mut(session_id) {
-                session.postpone_refresh(now, new_refresh_token);
-            }
+            state
+                .sessions
+                .write()
+                .await
+                .get_mut(session_id)?
+                .postpone_refresh(now, new_refresh_token);
             claims.unexpired_at(now)
         }
     }
