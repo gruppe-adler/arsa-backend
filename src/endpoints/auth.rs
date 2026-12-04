@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, PoisonError, Weak},
     time::{Duration, Instant},
 };
 
@@ -146,7 +146,7 @@ type KeycloakIdToken = IdToken<
 >;
 
 /// For the requests to the provider. The timeout keeps a provider that doesn't answer from holding
-/// up refreshes, which run one at a time.
+/// up a session's requests for long: they wait for its refresh.
 static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::ClientBuilder::new()
         .redirect(reqwest::redirect::Policy::none())
@@ -160,26 +160,51 @@ struct CachedOidcClient {
     client: Arc<KeycloakClient>,
 }
 
-static OIDC_CLIENT: tokio::sync::Mutex<Option<CachedOidcClient>> =
-    tokio::sync::Mutex::const_new(None);
+/// Never held while waiting for the provider, so a provider that doesn't answer doesn't queue up
+/// every login and refresh behind one request.
+static OIDC_CLIENT: std::sync::Mutex<Option<CachedOidcClient>> = std::sync::Mutex::new(None);
 
-/// Refreshes run one at a time. Requests that come in together with an expiring session would
-/// otherwise all send the same refresh token, and when the provider rotates refresh tokens all but
-/// the first are rejected, which signs the user out.
-static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// One lock per session that is being refreshed. Requests that come in together with an expiring
+/// session would otherwise all send the same refresh token, and when the provider rotates refresh
+/// tokens all but the first are rejected, which signs the user out. Requests of other sessions
+/// don't wait for them. An entry lives as long as a request holds or waits for its lock.
+static REFRESH_LOCKS: LazyLock<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+fn session_refresh_lock(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = REFRESH_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(lock) = locks.get(session_id).and_then(Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(session_id.to_string(), Arc::downgrade(&lock));
+    lock
+}
+
+fn forget_oidc_client() {
+    OIDC_CLIENT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+}
 
 /// The OIDC client, from the provider's discovery document. Kept for `OIDC_CLIENT_MAX_AGE`, so
 /// logins and refreshes don't each fetch the document and the provider's keys again.
 async fn oidc_client() -> Result<Arc<KeycloakClient>, ArsaError> {
-    let mut cached = OIDC_CLIENT.lock().await;
-    if let Some(cached) = cached.as_ref()
-        && cached.fetched.elapsed() < OIDC_CLIENT_MAX_AGE
     {
-        return Ok(cached.client.clone());
+        let cached = OIDC_CLIENT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cached.as_ref()
+            && cached.fetched.elapsed() < OIDC_CLIENT_MAX_AGE
+        {
+            return Ok(cached.client.clone());
+        }
     }
 
+    // Requests that miss the cache together each fetch it. That costs a few extra fetches once an
+    // hour, but none of them waits for another's timeout.
     let client = Arc::new(build_oidc_client().await?);
-    *cached = Some(CachedOidcClient {
+    *OIDC_CLIENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(CachedOidcClient {
         fetched: Instant::now(),
         client: client.clone(),
     });
@@ -219,7 +244,7 @@ where
         return Ok((client, claims));
     }
 
-    OIDC_CLIENT.lock().await.take();
+    forget_oidc_client();
     let client = oidc_client().await.map_err(VerifyError::Unavailable)?;
     let claims = id_token
         .claims(&client.id_token_verifier(), nonce)
@@ -296,7 +321,8 @@ pub async fn refresh_session(
     cookie_manager: &CookieManager,
     session_id: &str,
 ) -> Option<Claims> {
-    let _refreshing = REFRESH_LOCK.lock().await;
+    let lock = session_refresh_lock(session_id);
+    let _refreshing = lock.lock().await;
 
     // Read the session only now: a request that waited for the lock may find it refreshed already.
     let claims = state.sessions.read().await.get(session_id)?.clone();
@@ -694,6 +720,24 @@ mod tests {
         assert!(!pending.contains_key(&(MAX_PENDING_LOGINS - 1).to_string()));
     }
 
+    #[tokio::test]
+    async fn refreshes_of_different_sessions_dont_wait_for_each_other() {
+        let a = session_refresh_lock("refresh-lock-a");
+        let b = session_refresh_lock("refresh-lock-b");
+        let _a_refreshing = a.lock().await;
+
+        assert!(b.try_lock().is_ok());
+        assert!(session_refresh_lock("refresh-lock-a").try_lock().is_err());
+    }
+
+    #[test]
+    fn forgets_refresh_locks_nobody_holds() {
+        drop(session_refresh_lock("refresh-lock-gone"));
+        session_refresh_lock("refresh-lock-other");
+
+        let locks = REFRESH_LOCKS.lock().unwrap();
+        assert!(!locks.contains_key("refresh-lock-gone"));
+    }
     #[test]
     fn takes_roles_and_profile_from_the_id_token() {
         let iat = Utc::now();
