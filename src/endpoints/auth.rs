@@ -410,7 +410,9 @@ async fn refresh_claims(claims: &Claims) -> Result<Claims, RefreshError> {
     // in the identity provider then end the user's access at the next refresh. Without an ID
     // token the roles can't be checked, so the session ends.
     let Some(id_token) = token_response.extra_fields().id_token() else {
-        eprintln!("OIDC refresh returned no ID token, ending session");
+        eprintln!(
+            "OIDC refresh returned no ID token, ending session. The provider has to return one on refresh, see the README."
+        );
         return Err(RefreshError::Rejected);
     };
     // A refreshed ID token carries the nonce of the login or none at all, so it isn't checked.
