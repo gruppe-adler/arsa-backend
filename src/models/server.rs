@@ -190,3 +190,67 @@ pub struct ServerConfig {
     pub game: Game,
     pub operating: Operating,
 }
+
+impl ServerConfig {
+    /// Blanks the RCON password. Defaults never carry it: every new server gets its own, so it can't
+    /// be shared between servers or read from the seed. The join and admin passwords are kept, they
+    /// are meant to be the same on every server.
+    pub fn clear_generated_passwords(&mut self) {
+        self.rcon.password.clear();
+    }
+
+    /// ARSA needs RCON to manage the server, so it can't run without an RCON password. A request
+    /// that leaves it empty gets a random one instead. Join and admin passwords may stay empty.
+    pub fn ensure_rcon_password(&mut self) {
+        if self.rcon.password.trim().is_empty() {
+            self.rcon.password = uuid::Uuid::new_v4().simple().to_string();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_config() -> ServerConfig {
+        let seed: crate::models::defaults::Model =
+            serde_json::from_str(include_str!("../endpoints/defaults_seed.json")).unwrap();
+        seed.config
+    }
+
+    #[test]
+    fn seed_has_no_passwords() {
+        let config = seed_config();
+        assert_eq!(config.rcon.password, "");
+        assert_eq!(config.game.password, "");
+        assert_eq!(config.game.password_admin, "");
+    }
+
+    #[test]
+    fn fills_in_only_a_missing_rcon_password() {
+        let mut config = seed_config();
+        config.rcon.password = "  ".into();
+        config.ensure_rcon_password();
+        assert_eq!(config.rcon.password.len(), 32);
+        assert!(
+            config
+                .rcon
+                .password
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric())
+        );
+        assert_eq!(config.game.password, "", "join password may stay empty");
+        assert_eq!(
+            config.game.password_admin, "",
+            "admin password may stay empty"
+        );
+
+        let mut other = seed_config();
+        other.ensure_rcon_password();
+        assert_ne!(config.rcon.password, other.rcon.password);
+
+        config.rcon.password = "chosen".into();
+        config.ensure_rcon_password();
+        assert_eq!(config.rcon.password, "chosen");
+    }
+}
