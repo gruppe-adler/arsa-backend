@@ -1357,9 +1357,10 @@ pub struct UuidResponse {
 pub async fn post_server(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<super::auth::Claims>,
-    AppJson(params): AppJson<models::server::Model>,
+    AppJson(mut params): AppJson<models::server::Model>,
 ) -> Result<AppJson<UuidResponse>, ArsaError> {
     require_allowed_ports(&state, &params.config).await?;
+    params.config.ensure_rcon_password();
 
     let uuid = models::server::ActiveModel {
         name: Set(params.name.to_owned()),
@@ -1482,9 +1483,10 @@ pub async fn post_server(
 pub async fn put_server(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<super::auth::Claims>,
-    AppJson(params): AppJson<models::server::Model>,
+    AppJson(mut params): AppJson<models::server::Model>,
 ) -> Result<AppJson<SuccessResponse>, ArsaError> {
     require_allowed_ports(&state, &params.config).await?;
+    params.config.ensure_rcon_password();
 
     let server = models::server::Entity::find_by_id(params.uuid)
         .one(&state.db)

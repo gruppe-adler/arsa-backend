@@ -12,7 +12,16 @@ use crate::{
 /// Mirrors arsa-frontend's `src/utils/defaults.ts`.
 const SEED_JSON: &str = include_str!("./defaults_seed.json");
 
+/// The stored defaults, with the RCON password blanked. Rows saved before defaults stopped carrying
+/// it may still hold the old, publicly known seed password; it never leaves the backend. The shared
+/// join and admin passwords are kept.
 async fn get_or_seed(state: &Arc<AppState>) -> Result<models::defaults::Model, ArsaError> {
+    let mut defaults = get_or_seed_stored(state).await?;
+    defaults.config.clear_generated_passwords();
+    Ok(defaults)
+}
+
+async fn get_or_seed_stored(state: &Arc<AppState>) -> Result<models::defaults::Model, ArsaError> {
     if let Some(existing) = models::defaults::Entity::find_by_id(DEFAULTS_ID)
         .one(&state.db)
         .await?
@@ -74,11 +83,13 @@ pub async fn get_defaults(
 )]
 pub async fn put_defaults(
     State(state): State<Arc<AppState>>,
-    AppJson(params): AppJson<models::defaults::Model>,
+    AppJson(mut params): AppJson<models::defaults::Model>,
 ) -> Result<AppJson<models::defaults::Model>, ArsaError> {
+    params.config.clear_generated_passwords();
+
     // Ensure a row exists (and is seeded) before updating it, so PUT works
     // the same whether or not GET was ever called first.
-    get_or_seed(&state).await?;
+    get_or_seed_stored(&state).await?;
 
     let updated = models::defaults::ActiveModel {
         id: Set(DEFAULTS_ID),
@@ -114,5 +125,46 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn never_hands_out_or_stores_rcon_password() {
+        let state = crate::test_support::state().await;
+
+        // A row saved before defaults stopped carrying passwords.
+        let mut stored = get_or_seed_stored(&state).await.unwrap();
+        stored.config.rcon.password = "old-rcon".into();
+        stored.config.game.password = "old-join".into();
+        stored.config.game.password_admin = "old-admin".into();
+        models::defaults::ActiveModel {
+            id: Set(DEFAULTS_ID),
+            name: Set(stored.name.clone()),
+            branch: Set(stored.branch),
+            config: Set(stored.config.clone()),
+            startup_parameters_wrapper: Set(stored.startup_parameters_wrapper.clone()),
+        }
+        .update(&state.db)
+        .await
+        .unwrap();
+
+        let served = get_or_seed(&state).await.unwrap();
+        assert_eq!(served.config.rcon.password, "");
+        assert_eq!(
+            served.config.game.password, "old-join",
+            "join password is shared"
+        );
+        assert_eq!(
+            served.config.game.password_admin, "old-admin",
+            "admin password is shared"
+        );
+
+        let AppJson(saved) = put_defaults(State(state.clone()), AppJson(stored))
+            .await
+            .unwrap();
+        assert_eq!(saved.config.rcon.password, "");
+        let row = get_or_seed_stored(&state).await.unwrap();
+        assert_eq!(row.config.rcon.password, "");
+        assert_eq!(row.config.game.password, "old-join");
+        assert_eq!(row.config.game.password_admin, "old-admin");
     }
 }
