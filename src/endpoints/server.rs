@@ -435,7 +435,7 @@ pub async fn get_crash_log(
 
     let crash_report_path = get_crash_log_path(&id).await?;
 
-    if crash_report_path.exists() {
+    if !crash_report_path.is_file() {
         return Err(ArsaError::NotFound);
     }
 
@@ -827,7 +827,7 @@ pub async fn put_profile_file(
 }
 
 #[utoipa::path(
-    get,
+    post,
     tag = "server",
     path = "/{id}/start", params(IdParams),
     responses(
@@ -1140,7 +1140,7 @@ pub async fn server_update_player_count(
 }
 
 #[utoipa::path(
-    get,
+    post,
     tag = "server",
     path = "/{id}/stop",
     params(IdParams),
@@ -1273,6 +1273,7 @@ pub struct UuidResponse {
             "name": "My Arma Server",
             "isRunning": false,
             "branch": "stable",
+            "playerCount": 0,
             "config": {
                 "bindAddress": "0.0.0.0",
                 "bindPort": 2302,
@@ -1397,6 +1398,7 @@ pub async fn post_server(
             "name": "My Arma Server",
             "isRunning": false,
             "branch": "stable",
+            "playerCount": 0,
             "config": {
                 "bindAddress": "0.0.0.0",
                 "bindPort": 2302,

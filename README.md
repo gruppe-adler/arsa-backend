@@ -99,6 +99,18 @@ With bind mounts (`ARSA_USE_VOLUME=false`), run this in the backend's working di
 sudo chown -R 1000:1000 ars
 ```
 
+### Sign-in
+
+Users sign in with an OpenID Connect provider, Keycloak in practice:
+
+- `ARSA_OIDC_ISSUER`, `ARSA_OIDC_CLIENT_ID`, `ARSA_OIDC_CLIENT_SECRET`: the provider and the backend's confidential client.
+- `ARSA_OIDC_CALLBACK_URI`: the backend's `/api/v2/auth/callback`, as the browser reaches it. Its origin also counts as the backend's own for the origin check, e.g. for Swagger UI behind a reverse proxy.
+- `ARSA_OIDC_FRONTEND_URI`: where the backend sends the browser after signing in and out.
+- `ARSA_ALLOWED_ORIGINS`: every origin the frontend is served from, separated by `;`. Requests from other sites that change something are refused.
+- `ARSA_ACCESS_ROLE`, `ARSA_ADMIN_ROLE`: realm roles, read from the ID token's `realm_access` claim.
+
+The provider has to return an ID token when the backend refreshes a session, as Keycloak does. Roles are read from it, so roles taken away take effect at the next refresh. A provider that leaves it out ends every session at its first refresh, halfway through the token lifetime.
+
 ### Crash dumps
 
 When a server crashes, its log shows `Application crashed! Generated memory dump: /tmp/<id>.dmp`. The crash reporter sends the dump to the developers automatically. The dump stays in the stopped container until the server is started again, which recreates the container. To keep a copy, run this before restarting (the container name is the server's UUID):

@@ -494,7 +494,10 @@ pub async fn update_scenarios_from_branch(
         }
     });
 
-    Ok((StatusCode::ACCEPTED, AppJson(SuccessResponse { success: true })))
+    Ok((
+        StatusCode::ACCEPTED,
+        AppJson(SuccessResponse { success: true }),
+    ))
 }
 
 /// Branches with a scenario update in progress, so two updates of one branch can't race.
@@ -714,13 +717,13 @@ pub async fn get_scenarios_from_branch(
 }
 
 #[utoipa::path(
-    get,
+    post,
     tag = "image",
     path = "/pull/image/{branch}",
     params(BranchParams),
     responses((status = OK, description = "Image pull started, progress is sent over the WebSocket", body = SuccessResponse))
 )]
-pub async fn get_pull_image(
+pub async fn post_pull_image(
     State(state): State<Arc<AppState>>,
     Path(branch): Path<BranchParams>,
     Extension(claims): Extension<Claims>,

@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 
 use axum::http::HeaderValue;
+use reqwest::Url;
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -12,6 +13,10 @@ pub struct AppConfig {
     pub oidc_client_secret: String,
     pub oidc_callback_uri: String,
     pub oidc_frontend_uri: String,
+    /// The backend's public origin, from `oidc_callback_uri`, which points at the backend. Behind a
+    /// reverse proxy, `Host` may name the upstream instead, so it can't tell the backend's own
+    /// pages (Swagger UI) by itself.
+    pub backend_origin: Option<HeaderValue>,
     pub bind_address: String,
     pub use_volume: bool,
     pub server_volume: String,
@@ -30,8 +35,20 @@ pub struct AppConfig {
 
 static CONFIG: OnceLock<AppConfig> = OnceLock::new();
 
+/// The origin of a URL, as browsers send it in `Origin`: scheme, host and port unless it is the
+/// scheme's default.
+fn origin_of(url: &str) -> Option<HeaderValue> {
+    let origin = Url::parse(url).ok()?.origin();
+    if !origin.is_tuple() {
+        return None;
+    }
+    HeaderValue::from_str(&origin.ascii_serialization()).ok()
+}
+
 impl AppConfig {
     fn from_env() -> Self {
+        let callback_uri = std::env::var("ARSA_OIDC_CALLBACK_URI")
+            .unwrap_or_else(|_| "http://localhost:3000/api/v2/auth/callback".to_string());
         AppConfig {
             allowed_origins: if let Ok(origins_env) = std::env::var("ARSA_ALLOWED_ORIGINS") {
                 origins_env
@@ -47,10 +64,10 @@ impl AppConfig {
             oidc_issuer: std::env::var("ARSA_OIDC_ISSUER").unwrap_or_default(),
             oidc_client_id: std::env::var("ARSA_OIDC_CLIENT_ID").unwrap_or_default(),
             oidc_client_secret: std::env::var("ARSA_OIDC_CLIENT_SECRET").unwrap_or_default(),
-            oidc_callback_uri: std::env::var("ARSA_OIDC_CALLBACK_URI")
-                .unwrap_or_else(|_| "http://localhost:3000/callback".to_string()),
+            oidc_callback_uri: callback_uri.clone(),
+            backend_origin: origin_of(&callback_uri),
             oidc_frontend_uri: std::env::var("ARSA_OIDC_FRONTEND_URI")
-                .unwrap_or_else(|_| "http://localhost:5173/callback".to_string()),
+                .unwrap_or_else(|_| "http://localhost:5173/".to_string()),
             use_volume: std::env::var("ARSA_USE_VOLUME")
                 .unwrap_or("false".to_string())
                 .parse()
@@ -94,5 +111,27 @@ impl AppConfig {
         CONFIG
             .get()
             .expect("AppConfig accessed before init() was called")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takes_the_origin_from_a_url() {
+        assert_eq!(
+            origin_of("https://api.arsa.example.org/api/v2/auth/callback").unwrap(),
+            "https://api.arsa.example.org"
+        );
+        assert_eq!(
+            origin_of("http://localhost:3000/callback").unwrap(),
+            "http://localhost:3000"
+        );
+        assert_eq!(
+            origin_of("https://api.arsa.example.org:443/callback").unwrap(),
+            "https://api.arsa.example.org"
+        );
+        assert_eq!(origin_of("not a url"), None);
     }
 }

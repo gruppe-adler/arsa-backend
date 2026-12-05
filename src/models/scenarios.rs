@@ -1,7 +1,6 @@
 use crate::endpoints::server::Branch;
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait,
-    entity::prelude::*,
+    ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait, entity::prelude::*,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -56,6 +55,7 @@ pub async fn migrate_composite_primary_key(db: &DatabaseConnection) -> Result<()
         r#"INSERT INTO "scenario" ("path", "name", "branch") SELECT "path", "name", "branch" FROM "scenario_old""#,
     )
     .await?;
-    txn.execute_unprepared(r#"DROP TABLE "scenario_old""#).await?;
+    txn.execute_unprepared(r#"DROP TABLE "scenario_old""#)
+        .await?;
     txn.commit().await
 }
