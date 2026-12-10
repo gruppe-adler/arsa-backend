@@ -62,6 +62,7 @@ mod endpoints;
 mod middleware;
 mod models;
 mod rcon;
+mod registry;
 mod server_query;
 mod shared;
 #[cfg(test)]
@@ -223,6 +224,7 @@ async fn main() -> anyhow::Result<()> {
         .routes(routes!(post_pull_image))
         .routes(routes!(get_pull_logs))
         .routes(routes!(get_image_version))
+        .routes(routes!(get_image_versions))
         .routes(routes!(update_scenarios_from_branch))
         .routes(routes!(get_scenarios_from_branch))
         .routes(routes!(get_status));
