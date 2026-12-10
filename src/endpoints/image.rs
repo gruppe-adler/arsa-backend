@@ -13,9 +13,9 @@ use bollard::{
     container::LogOutput,
     models::{ContainerCreateBody, CreateImageInfo, HostConfig},
     query_parameters::{
-        CreateContainerOptionsBuilder, CreateImageOptions, ListContainersOptionsBuilder,
-        LogsOptions, RemoveContainerOptionsBuilder, RemoveImageOptionsBuilder,
-        StopContainerOptionsBuilder,
+        CreateContainerOptionsBuilder, CreateImageOptions, InspectImageOptions,
+        ListContainersOptionsBuilder, LogsOptions, RemoveContainerOptionsBuilder,
+        RemoveImageOptionsBuilder, StopContainerOptionsBuilder,
     },
 };
 use futures::StreamExt;
@@ -73,7 +73,7 @@ pub async fn pull_image(state: &Arc<AppState>, branch: &Branch, actor: String) {
 
     let old_image = state
         .docker
-        .inspect_image(&image_name)
+        .inspect_image(&image_name, None::<InspectImageOptions>)
         .await
         .ok()
         .and_then(|image| image.id);
@@ -156,7 +156,11 @@ async fn run_pull(state: &Arc<AppState>, image_name: &str, pull_id: &Uuid) -> Re
     if let Some(err) = error {
         return Err(err);
     }
-    match state.docker.inspect_image(image_name).await {
+    match state
+        .docker
+        .inspect_image(image_name, None::<InspectImageOptions>)
+        .await
+    {
         Ok(_) => Ok(()),
         Err(err) => Err(format!("the image is missing after the pull: {err}")),
     }
@@ -213,7 +217,7 @@ async fn remove_replaced_image(state: &Arc<AppState>, image_name: &str, old_imag
     };
     let new_image = state
         .docker
-        .inspect_image(image_name)
+        .inspect_image(image_name, None::<InspectImageOptions>)
         .await
         .ok()
         .and_then(|image| image.id);
@@ -390,7 +394,7 @@ pub async fn get_image_version(
 ) -> Result<AppJson<ImageVersionResponse>, ArsaError> {
     let inspect_result = state
         .docker
-        .inspect_image(&get_image_name(&branch.branch))
+        .inspect_image(&get_image_name(&branch.branch), None::<InspectImageOptions>)
         .await;
 
     let image_inspect = match inspect_result {
@@ -448,7 +452,11 @@ pub async fn update_scenarios_from_branch(
 
     let branch = branch.branch;
     let image_name = get_image_name(&branch);
-    if let Err(err) = state.docker.inspect_image(&image_name).await {
+    if let Err(err) = state
+        .docker
+        .inspect_image(&image_name, None::<InspectImageOptions>)
+        .await
+    {
         if let bollard::errors::Error::DockerResponseServerError {
             status_code: 404, ..
         } = &err
