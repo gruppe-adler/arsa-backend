@@ -6,7 +6,7 @@ use std::{
 
 use axum::{
     Extension,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use bollard::{
@@ -15,7 +15,7 @@ use bollard::{
     query_parameters::{
         CreateContainerOptionsBuilder, CreateImageOptions, InspectImageOptions,
         ListContainersOptionsBuilder, LogsOptions, RemoveContainerOptionsBuilder,
-        RemoveImageOptionsBuilder, StopContainerOptionsBuilder,
+        RemoveImageOptionsBuilder, StopContainerOptionsBuilder, TagImageOptions,
     },
 };
 use futures::StreamExt;
@@ -23,7 +23,9 @@ use sea_orm::{
     ActiveValue::Set, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, TransactionTrait,
     sea_query::OnConflict,
 };
+use serde::Deserialize;
 use tokio::time::{sleep, timeout};
+use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::{
@@ -40,34 +42,54 @@ use crate::{
     models::{
         self,
         log::LogAction,
-        responses::{ErrorResponse, ImageVersionResponse, ServerStatusUpdates, SuccessResponse},
+        responses::{
+            ErrorResponse, ImageVersionResponse, PublishedImageVersion, ServerStatusUpdates,
+            SuccessResponse,
+        },
         server::ArsStatus,
     },
-    shared::{AppJson, ArsaError, harden_ars_host_config, log_action},
+    registry::{self, BRANCH_LABEL, VERSION_LABEL},
+    shared::{AppJson, ArsaError, harden_ars_host_config, log_action_with_detail},
 };
 
 /// How often a pull is tried before it counts as failed. Large layers sometimes fail on a dropped
 /// connection.
 const PULL_ATTEMPTS: usize = 2;
 
-/// Pulls a branch's image in the background. Once it succeeded, the containers of the image it
-/// replaced are removed, so the servers get one with the new image on their next start, and the
-/// old image is removed. If it fails, nothing is removed, the status becomes `RecreatingFailure`
-/// and the pull's log stays, so the error can still be read.
-pub async fn pull_image(state: &Arc<AppState>, branch: &Branch, actor: String) {
-    let image_name = get_image_name(branch);
+/// Pulls a branch's image in the background: the latest one, or with `version` that version's
+/// pinned image, which is then tagged as the branch's image, so the servers start it. Once it
+/// succeeded, the containers of the image it replaced are removed, so the servers get one with the
+/// new image on their next start, and the old image is removed. If it fails, nothing is removed,
+/// the status becomes `RecreatingFailure` and the pull's log stays, so the error can still be read.
+pub async fn pull_image(
+    state: &Arc<AppState>,
+    branch: &Branch,
+    version: Option<String>,
+    actor: String,
+) {
+    let branch = *branch;
+    let image_name = get_image_name(&branch);
+    let pull_name = match &version {
+        Some(version) => format!("{}:{version}", AppConfig::get().ars_container),
+        None => image_name.clone(),
+    };
+    // Says in the host log which image was pulled.
+    let detail = version
+        .as_ref()
+        .map(|version| format!("{} {version}", get_image_branch_as_string(&branch)));
 
-    println!("Pulling: {}", image_name);
+    println!("Pulling: {}", pull_name);
 
     if let Err(err) = status_update(state, models::server::ArsStatus::Recreating).await {
         println!("{:?}", err);
     }
 
-    let _ = log_action(
+    let _ = log_action_with_detail(
         state,
         LogAction::ImagePullStarted,
         None,
         Some(actor.clone()),
+        detail.clone(),
     )
     .await;
 
@@ -85,12 +107,20 @@ pub async fn pull_image(state: &Arc<AppState>, branch: &Branch, actor: String) {
         let pull_id = Uuid::new_v4();
         let mut result = Ok(());
         for attempt in 1..=PULL_ATTEMPTS {
-            result = run_pull(&state, &image_name, &pull_id).await;
+            result = run_pull(&state, &pull_name, &pull_id).await;
             match &result {
                 Ok(()) => break,
                 Err(err) => eprintln!(
-                    "Pulling {image_name} failed (attempt {attempt} of {PULL_ATTEMPTS}): {err}"
+                    "Pulling {pull_name} failed (attempt {attempt} of {PULL_ATTEMPTS}): {err}"
                 ),
+            }
+        }
+
+        if result.is_ok() && pull_name != image_name {
+            result = tag_as_branch_image(&state, &pull_name, &branch).await;
+            if let Err(err) = &result {
+                eprintln!("Can't use {pull_name} as the {image_name} image: {err}");
+                record_pull_error(&state, &pull_id, err.clone()).await;
             }
         }
 
@@ -100,7 +130,14 @@ pub async fn pull_image(state: &Arc<AppState>, branch: &Branch, actor: String) {
             {
                 println!("{:?}", err);
             }
-            let _ = log_action(&state, LogAction::ImagePullFailed, None, Some(actor)).await;
+            let _ = log_action_with_detail(
+                &state,
+                LogAction::ImagePullFailed,
+                None,
+                Some(actor),
+                detail,
+            )
+            .await;
             return;
         }
 
@@ -127,8 +164,88 @@ pub async fn pull_image(state: &Arc<AppState>, branch: &Branch, actor: String) {
             println!("{:?}", err);
         }
 
-        let _ = log_action(&state, LogAction::ImagePullFinished, None, Some(actor)).await;
+        let _ = log_action_with_detail(
+            &state,
+            LogAction::ImagePullFinished,
+            None,
+            Some(actor),
+            detail,
+        )
+        .await;
     });
+}
+
+/// Tags the pulled image `pull_name` as the image of `branch` and removes the `pull_name` tag, so
+/// the image keeps one tag, like after a pull of the branch's latest image. Refuses an image built
+/// for another branch, and removes it again.
+async fn tag_as_branch_image(
+    state: &Arc<AppState>,
+    pull_name: &str,
+    branch: &Branch,
+) -> Result<(), String> {
+    let branch_name = get_image_branch_as_string(branch);
+    let labels = state
+        .docker
+        .inspect_image(pull_name, None::<InspectImageOptions>)
+        .await
+        .map_err(|err| format!("can't inspect {pull_name}: {err}"))?
+        .config
+        .and_then(|config| config.labels)
+        .unwrap_or_default();
+
+    let result = match labels.get(BRANCH_LABEL) {
+        Some(image_branch) if *image_branch != branch_name => Err(format!(
+            "{pull_name} is an image of the {image_branch} branch, not of {branch_name}"
+        )),
+        _ => state
+            .docker
+            .tag_image(
+                pull_name,
+                Some(TagImageOptions {
+                    repo: Some(AppConfig::get().ars_container.clone()),
+                    tag: Some(branch_name),
+                }),
+            )
+            .await
+            .map_err(|err| format!("can't tag {pull_name}: {err}")),
+    };
+
+    // Without force this only removes the tag while the image has another one.
+    if let Err(err) = state
+        .docker
+        .remove_image(
+            pull_name,
+            Some(RemoveImageOptionsBuilder::new().build()),
+            None,
+        )
+        .await
+    {
+        eprintln!("Can't remove the tag {pull_name}: {err}");
+    }
+
+    result
+}
+
+/// Adds an error to the pull's log, so it is shown with the pull's progress.
+async fn record_pull_error(state: &Arc<AppState>, pull_id: &Uuid, message: String) {
+    let pull_log = models::pull_log::Model {
+        id: Uuid::new_v4().to_string(),
+        pull_id: *pull_id,
+        error_detail_message: message,
+        ..Default::default()
+    };
+    if let Err(err) = models::pull_log::Entity::insert(pull_log.clone().into_active_model())
+        .exec(&state.db)
+        .await
+    {
+        println!("{:?}", err);
+    }
+    if let Err(err) = send_message(
+        state,
+        &ServerStatusUpdates::CreateImageProgress { info: pull_log },
+    ) {
+        println!("{:?}", err);
+    }
 }
 
 /// Runs one pull and forwards its progress. Fails if Docker reported an error, or if the image
@@ -378,8 +495,6 @@ pub async fn get_pull_logs(
 
     Ok(AppJson(logs))
 }
-
-const VERSION_LABEL: &str = "de.grad.arsa.version";
 
 #[utoipa::path(
     get,
@@ -724,20 +839,41 @@ pub async fn get_scenarios_from_branch(
     }))
 }
 
+#[derive(IntoParams, Deserialize)]
+#[into_params(parameter_in = Query)]
+pub struct PullImageQuery {
+    /// Version to pull, one of `/image-versions/{branch}`. Omit to pull the branch's latest image.
+    #[param(example = "1.9.0.42")]
+    pub version: Option<String>,
+}
+
 #[utoipa::path(
     post,
     tag = "image",
     path = "/pull/image/{branch}",
-    params(BranchParams),
-    responses((status = OK, description = "Image pull started, progress is sent over the WebSocket", body = SuccessResponse))
+    params(BranchParams, PullImageQuery),
+    responses(
+        (status = OK, description = "Image pull started, progress is sent over the WebSocket", body = SuccessResponse),
+        (status = BAD_REQUEST, description = "A pull is already running, or the version isn't a version", body = ErrorResponse),
+    )
 )]
 pub async fn post_pull_image(
     State(state): State<Arc<AppState>>,
     Path(branch): Path<BranchParams>,
+    Query(query): Query<PullImageQuery>,
     Extension(claims): Extension<Claims>,
 ) -> Result<AppJson<SuccessResponse>, ArsaError> {
     if !claims.has_role(&AppConfig::get().admin_role) {
         return Err(ArsaError::Unauthorized);
+    }
+
+    let version = query.version.filter(|version| !version.is_empty());
+    if let Some(version) = &version
+        && !registry::is_version_tag(version)
+    {
+        return Err(ArsaError::BadRequestMessage(format!(
+            "{version} is not a version like 1.9.0.42"
+        )));
     }
 
     if *(state.status.lock().await) == ArsStatus::Recreating {
@@ -746,9 +882,41 @@ pub async fn post_pull_image(
 
     // The servers keep running while the image downloads. Their containers are replaced once the
     // pull succeeded, see pull_image.
-    pull_image(&state, &branch.branch, claims.get_user()).await;
+    pull_image(&state, &branch.branch, version, claims.get_user()).await;
 
     Ok(AppJson(SuccessResponse { success: true }))
+}
+
+#[utoipa::path(
+    get,
+    tag = "image",
+    path = "/image-versions/{branch}",
+    params(BranchParams),
+    responses(
+        (status = OK, description = "Versions of the branch's image that can be pulled, newest first", body = Vec<PublishedImageVersion>),
+        (status = INTERNAL_SERVER_ERROR, description = "The registry can't be read", body = ErrorResponse),
+    )
+)]
+pub async fn get_image_versions(
+    Path(branch): Path<BranchParams>,
+    Extension(claims): Extension<Claims>,
+) -> Result<AppJson<Vec<PublishedImageVersion>>, ArsaError> {
+    if !claims.has_role(&AppConfig::get().admin_role) {
+        return Err(ArsaError::Unauthorized);
+    }
+
+    let branch_name = get_image_branch_as_string(&branch.branch);
+    let versions = registry::list_published_versions(&AppConfig::get().ars_container)
+        .await?
+        .into_iter()
+        .filter(|version| version.info.branch.as_deref() == Some(branch_name.as_str()))
+        .map(|version| PublishedImageVersion {
+            version: version.tag,
+            created: version.info.created,
+        })
+        .collect();
+
+    Ok(AppJson(versions))
 }
 
 #[utoipa::path(

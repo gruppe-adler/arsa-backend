@@ -79,6 +79,16 @@ pub struct ImageVersionResponse {
     pub version: String,
 }
 
+/// A version of an image in the registry
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishedImageVersion {
+    /// The version, which is also the image's tag, like `1.9.0.42`
+    pub version: String,
+    /// When the image was built
+    pub created: Option<String>,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct SuccessResponse {
     pub success: bool,
