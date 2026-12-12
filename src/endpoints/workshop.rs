@@ -14,6 +14,8 @@ use axum::extract::Path;
 use axum::extract::Query;
 use reqwest::Client;
 use std::sync::LazyLock;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 use tokio::sync::RwLock;
 
 use crate::shared::AppJson;
@@ -125,11 +127,33 @@ pub async fn get_workshop(
     Ok(AppJson(WorkshopResponse { assets }))
 }
 
-/// Fetches the upstream asset detail page (`/workshop/{id}-asset.json`) and returns its
-/// `pageProps`. Asset IDs are upper-cased because upstream lookups are case-sensitive.
+/// How long a detail page may be served from upstream's CDN cache, in seconds.
+const DETAIL_MAX_AGE_SECS: u64 = 300;
+
+/// Builds the `{id}-{name}` slug of an asset detail page.
+///
+/// Upstream's CDN caches each detail URL for an hour and ignores `Cache-Control` and
+/// unknown query parameters, so a fixed slug keeps returning the old version after a mod
+/// update. Upstream only reads the ID and accepts any name, so the name changes every
+/// `DETAIL_MAX_AGE_SECS` to get a fresh copy.
+fn detail_slug(id: &str, unix_secs: u64) -> String {
+    format!(
+        "{}-asset-{}",
+        id.to_ascii_uppercase(),
+        unix_secs / DETAIL_MAX_AGE_SECS
+    )
+}
+
+/// Fetches the upstream asset detail page (`/workshop/{slug}.json`, see `detail_slug`) and
+/// returns its `pageProps`. Asset IDs are upper-cased because upstream lookups are
+/// case-sensitive.
 async fn fetch_asset_page_props(id: &str) -> Result<serde_json::Value, ArsaError> {
     let client = Client::new();
-    let slug = format!("{}-asset", id.to_ascii_uppercase());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let slug = detail_slug(id, now);
 
     let build_id = cached_build_id(&client).await?;
     let mut response = client
@@ -205,7 +229,7 @@ pub async fn get_workshop_detail(
 
 /// List scenarios and dependencies for a workshop asset
 ///
-/// Read from the upstream asset detail page (`/workshop/{id}-asset.json`).
+/// Read from the upstream asset detail page.
 /// Returns the scenarios bundled with the asset's current version, plus the
 /// full resolved dependency list.
 #[utoipa::path(
@@ -238,4 +262,17 @@ pub async fn get_workshop_scenarios(
         scenarios: version_detail.scenarios,
         dependencies: version_detail.dependencies,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detail_slug_changes_once_per_max_age() {
+        let slug = detail_slug("8f4f48b7eb1b28c7", 600);
+        assert_eq!(slug, "8F4F48B7EB1B28C7-asset-2");
+        assert_eq!(detail_slug("8f4f48b7eb1b28c7", 899), slug);
+        assert_ne!(detail_slug("8f4f48b7eb1b28c7", 900), slug);
+    }
 }
