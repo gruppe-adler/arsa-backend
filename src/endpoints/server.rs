@@ -1797,7 +1797,7 @@ pub async fn create_server_container(
 
     fs::write(
         get_config_json_path(&uuid).await?,
-        serde_json::to_string(&container_config(config)).unwrap(),
+        container_config(config)?.to_string(),
     )
     .await?;
 
@@ -1934,10 +1934,18 @@ pub async fn create_server_container(
 
 /// The config the server container gets. RCON always runs with `admin` permission: ARSA is the
 /// only RCON client and decides itself which of its users may run which command.
-fn container_config(config: &models::server::ServerConfig) -> models::server::ServerConfig {
-    let mut config = config.clone();
-    config.rcon.permission = "admin".to_string();
-    config
+///
+/// A minimum grass distance of 0 means no minimum. The game server only takes 50 to 150 and doesn't
+/// start with a 0, so the entry is left out then.
+fn container_config(config: &models::server::ServerConfig) -> Result<Value, serde_json::Error> {
+    let mut written = serde_json::to_value(config)?;
+    written["rcon"]["permission"] = "admin".into();
+    if config.game.game_properties.server_min_grass_distance == 0
+        && let Some(properties) = written["game"]["gameProperties"].as_object_mut()
+    {
+        properties.remove("serverMinGrassDistance");
+    }
+    Ok(written)
 }
 
 async fn create_dirs(uuid: Uuid) -> Result<(), ArsaError> {
@@ -1957,12 +1965,33 @@ mod tests {
         let mut config = seed.config;
         config.rcon.permission = "monitor".to_string();
 
-        let written = container_config(&config);
+        let written = container_config(&config).unwrap();
 
-        assert_eq!(written.rcon.permission, "admin");
-        assert_eq!(written.rcon.password, config.rcon.password);
+        assert_eq!(written["rcon"]["permission"], "admin");
+        assert_eq!(written["rcon"]["password"], config.rcon.password);
         // The stored config stays as it was.
         assert_eq!(config.rcon.permission, "monitor");
+    }
+
+    #[test]
+    fn container_config_leaves_out_a_grass_distance_of_zero() {
+        let seed: crate::models::defaults::Model =
+            serde_json::from_str(include_str!("defaults_seed.json")).unwrap();
+        let mut config = seed.config;
+
+        config.game.game_properties.server_min_grass_distance = 50;
+        let written = container_config(&config).unwrap();
+        assert_eq!(
+            written["game"]["gameProperties"]["serverMinGrassDistance"],
+            50
+        );
+
+        config.game.game_properties.server_min_grass_distance = 0;
+        let written = container_config(&config).unwrap();
+        let properties = written["game"]["gameProperties"].as_object().unwrap();
+        assert!(!properties.contains_key("serverMinGrassDistance"));
+        // Only that entry is left out.
+        assert!(properties.contains_key("serverMaxViewDistance"));
     }
 
     #[tokio::test]
