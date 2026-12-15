@@ -88,6 +88,7 @@ pub async fn put_defaults(
 ) -> Result<AppJson<models::defaults::Model>, ArsaError> {
     params.config.clear_generated_passwords();
     params.config.validate()?;
+    params.startup_parameters_wrapper.validate()?;
 
     // Ensure a row exists (and is seeded) before updating it, so PUT works
     // the same whether or not GET was ever called first.
@@ -181,6 +182,23 @@ mod tests {
 
         assert!(
             matches!(&result, Err(ArsaError::BadRequestMessage(m)) if m.contains("game.scenarioId")),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(get_or_seed(&state).await.unwrap(), stored);
+    }
+
+    #[tokio::test]
+    async fn rejects_out_of_range_startup_parameters() {
+        let state = crate::test_support::state().await;
+        let stored = get_or_seed(&state).await.unwrap();
+
+        let mut edited = stored.clone();
+        edited.startup_parameters_wrapper.startup_parameters[0].value = 0.into();
+        let result = put_defaults(State(state.clone()), AppJson(edited)).await;
+
+        assert!(
+            matches!(&result, Err(ArsaError::BadRequestMessage(m)) if m.contains("startupParameters.maxFPS must be at least 1")),
             "{:?}",
             result.err()
         );

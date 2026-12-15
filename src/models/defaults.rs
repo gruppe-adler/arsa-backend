@@ -4,7 +4,10 @@ use utoipa::ToSchema;
 
 use crate::{
     endpoints::server::Branch,
-    models::server::{ServerConfig, StartupParameterWrapper},
+    models::{
+        server::ServerConfig,
+        startup_parameters::{self, StartupParameter, StartupParameterWrapper},
+    },
 };
 
 /// Singleton row id — there is only ever one set of global server defaults.
@@ -26,7 +29,13 @@ pub struct Model {
 
     pub config: ServerConfig,
 
-    #[serde(flatten)]
+    #[serde(
+        rename = "startupParameters",
+        default,
+        serialize_with = "startup_parameters::serialize",
+        deserialize_with = "startup_parameters::deserialize"
+    )]
+    #[schema(value_type = Vec<StartupParameter>, required = true)]
     pub startup_parameters_wrapper: StartupParameterWrapper,
 }
 

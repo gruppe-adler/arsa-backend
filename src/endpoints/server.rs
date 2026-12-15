@@ -845,6 +845,8 @@ pub async fn start_server(
         .one(&state.db)
         .await?
         .ok_or(ArsaError::NotFound)?;
+    // Saving checks them too, but a server saved before that may hold values the game can't take.
+    server.startup_parameters_wrapper.validate()?;
 
     server_update_player_count(&id, &state, 0).await?;
 
@@ -1340,11 +1342,9 @@ pub struct UuidResponse {
             },
             "startupParameters": [
                 {
-                    "parameter": "port",
-                    "tooltip": "Server port",
+                    "parameter": "maxFPS",
                     "enabled": true,
-                    "type": "number",
-                    "value": 2302
+                    "value": 30
                 }
             ]
         })
@@ -1361,6 +1361,7 @@ pub async fn post_server(
 ) -> Result<AppJson<UuidResponse>, ArsaError> {
     params.config.ensure_rcon_password();
     params.config.validate()?;
+    params.startup_parameters_wrapper.validate()?;
     require_allowed_ports(&state, &params.config).await?;
 
     let uuid = models::server::ActiveModel {
@@ -1467,11 +1468,9 @@ pub async fn post_server(
             },
             "startupParameters": [
                 {
-                    "parameter": "port",
-                    "tooltip": "Server port",
+                    "parameter": "maxFPS",
                     "enabled": true,
-                    "type": "number",
-                    "value": 2302
+                    "value": 30
                 }
             ]
         })
@@ -1488,6 +1487,7 @@ pub async fn put_server(
 ) -> Result<AppJson<SuccessResponse>, ArsaError> {
     params.config.ensure_rcon_password();
     params.config.validate()?;
+    params.startup_parameters_wrapper.validate()?;
     require_allowed_ports(&state, &params.config).await?;
 
     let server = models::server::Entity::find_by_id(params.uuid)
@@ -1905,19 +1905,7 @@ pub async fn create_server_container(
         "/ars/arsa/repo/".to_string(),
     ];
 
-    for param in &server.startup_parameters_wrapper.startup_parameters {
-        if !param.enabled {
-            continue;
-        }
-        args.push(format!("-{}", param.parameter));
-        if let Some(arg_value) = &param.value {
-            let str_arg = match &arg_value {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            args.push(str_arg);
-        }
-    }
+    args.extend(server.startup_parameters_wrapper.args());
 
     let config = ContainerCreateBody {
         image: Some(get_image_name(&server.branch)),
@@ -2135,5 +2123,49 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(row.config, stored.config);
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_startup_parameters_and_keeps_the_stored_ones() {
+        use crate::{
+            models::startup_parameters::StartupParameterValue, shared::ArsaError, test_support,
+        };
+        use axum::{Extension, extract::State};
+        use sea_orm::EntityTrait;
+
+        test_support::init_config();
+        let state = test_support::state().await;
+        let stored = test_support::add_server(&state, "server", 2001, false).await;
+
+        let mut edited = stored.clone();
+        edited
+            .startup_parameters_wrapper
+            .startup_parameters
+            .push(StartupParameterValue {
+                parameter: "config".into(),
+                enabled: true,
+                value: "/somewhere/else.json".into(),
+            });
+        let result = super::put_server(
+            State(state.clone()),
+            Extension(test_support::claims(&[test_support::ACCESS_ROLE])),
+            crate::shared::AppJson(edited),
+        )
+        .await;
+
+        assert!(
+            matches!(&result, Err(ArsaError::BadRequestMessage(m)) if m.contains("\"config\" is not a startup parameter")),
+            "{:?}",
+            result.err()
+        );
+        let row = crate::models::server::Entity::find_by_id(stored.uuid)
+            .one(&state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.startup_parameters_wrapper,
+            stored.startup_parameters_wrapper
+        );
     }
 }

@@ -10,5 +10,6 @@ pub mod responses;
 pub mod scenarios;
 pub mod server;
 pub mod settings;
+pub mod startup_parameters;
 pub mod user;
 pub mod workshop;
