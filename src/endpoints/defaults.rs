@@ -78,7 +78,8 @@ pub async fn get_defaults(
         content = inline(models::defaults::Model)
     ),
     responses(
-        (status = OK, description = "Defaults were saved", body = models::defaults::Model)
+        (status = OK, description = "Defaults were saved", body = models::defaults::Model),
+        (status = BAD_REQUEST, description = "Invalid server configuration", body = models::responses::ErrorResponse)
     )
 )]
 pub async fn put_defaults(
@@ -86,6 +87,7 @@ pub async fn put_defaults(
     AppJson(mut params): AppJson<models::defaults::Model>,
 ) -> Result<AppJson<models::defaults::Model>, ArsaError> {
     params.config.clear_generated_passwords();
+    params.config.validate()?;
 
     // Ensure a row exists (and is seeded) before updating it, so PUT works
     // the same whether or not GET was ever called first.
@@ -166,5 +168,22 @@ mod tests {
         assert_eq!(row.config.rcon.password, "");
         assert_eq!(row.config.game.password, "old-join");
         assert_eq!(row.config.game.password_admin, "old-admin");
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_defaults_and_keeps_the_stored_ones() {
+        let state = crate::test_support::state().await;
+        let stored = get_or_seed(&state).await.unwrap();
+
+        let mut edited = stored.clone();
+        edited.config.game.scenario_id = "not a scenario".into();
+        let result = put_defaults(State(state.clone()), AppJson(edited)).await;
+
+        assert!(
+            matches!(&result, Err(ArsaError::BadRequestMessage(m)) if m.contains("game.scenarioId")),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(get_or_seed(&state).await.unwrap(), stored);
     }
 }

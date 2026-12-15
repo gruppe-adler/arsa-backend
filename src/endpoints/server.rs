@@ -1296,8 +1296,8 @@ pub struct UuidResponse {
                     "name": "Test Server",
                     "password": "password",
                     "passwordAdmin": "adminPassword",
-                    "admins": ["admin1", "admin2"],
-                    "scenarioId": "veh_rc_enoch",
+                    "admins": ["76561198000000000"],
+                    "scenarioId": "{59AD59368755F41A}Missions/21_GM_Eden.conf",
                     "maxPlayers": 64,
                     "visible": true,
                     "crossPlatform": true,
@@ -1317,9 +1317,9 @@ pub struct UuidResponse {
                     "modsRequiredByDefault": false,
                     "mods": [
                         {
-                            "modId": "mod1",
-                            "name": "CBA_A3",
-                            "version": "3.15.0",
+                            "modId": "5965550F24A0C152",
+                            "name": "Where Am I",
+                            "version": "1.2.0",
                             "required": true
                         }
                     ]
@@ -1359,8 +1359,9 @@ pub async fn post_server(
     Extension(claims): Extension<super::auth::Claims>,
     AppJson(mut params): AppJson<models::server::Model>,
 ) -> Result<AppJson<UuidResponse>, ArsaError> {
-    require_allowed_ports(&state, &params.config).await?;
     params.config.ensure_rcon_password();
+    params.config.validate()?;
+    require_allowed_ports(&state, &params.config).await?;
 
     let uuid = models::server::ActiveModel {
         name: Set(params.name.to_owned()),
@@ -1422,8 +1423,8 @@ pub async fn post_server(
                     "name": "Test Server",
                     "password": "password",
                     "passwordAdmin": "adminPassword",
-                    "admins": ["admin1", "admin2"],
-                    "scenarioId": "veh_rc_enoch",
+                    "admins": ["76561198000000000"],
+                    "scenarioId": "{59AD59368755F41A}Missions/21_GM_Eden.conf",
                     "maxPlayers": 64,
                     "visible": true,
                     "crossPlatform": true,
@@ -1443,9 +1444,9 @@ pub async fn post_server(
                     "modsRequiredByDefault": false,
                     "mods": [
                         {
-                            "modId": "mod1",
-                            "name": "CBA_A3",
-                            "version": "3.15.0",
+                            "modId": "5965550F24A0C152",
+                            "name": "Where Am I",
+                            "version": "1.2.0",
                             "required": true
                         }
                     ]
@@ -1485,8 +1486,9 @@ pub async fn put_server(
     Extension(claims): Extension<super::auth::Claims>,
     AppJson(mut params): AppJson<models::server::Model>,
 ) -> Result<AppJson<SuccessResponse>, ArsaError> {
-    require_allowed_ports(&state, &params.config).await?;
     params.config.ensure_rcon_password();
+    params.config.validate()?;
+    require_allowed_ports(&state, &params.config).await?;
 
     let server = models::server::Entity::find_by_id(params.uuid)
         .one(&state.db)
@@ -2101,5 +2103,37 @@ mod tests {
     #[test]
     fn ignores_other_errors() {
         assert_eq!(port_in_use_error(&docker_error("No such image")), None);
+    }
+
+    #[tokio::test]
+    async fn rejects_an_invalid_config_and_keeps_the_stored_one() {
+        use crate::{shared::ArsaError, test_support};
+        use axum::{Extension, extract::State};
+        use sea_orm::EntityTrait;
+
+        test_support::init_config();
+        let state = test_support::state().await;
+        let stored = test_support::add_server(&state, "server", 2001, false).await;
+
+        let mut edited = stored.clone();
+        edited.config.game.max_players = 500;
+        let result = super::put_server(
+            State(state.clone()),
+            Extension(test_support::claims(&[test_support::ACCESS_ROLE])),
+            crate::shared::AppJson(edited),
+        )
+        .await;
+
+        assert!(
+            matches!(&result, Err(ArsaError::BadRequestMessage(m)) if m.contains("game.maxPlayers")),
+            "{:?}",
+            result.err()
+        );
+        let row = crate::models::server::Entity::find_by_id(stored.uuid)
+            .one(&state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.config, stored.config);
     }
 }

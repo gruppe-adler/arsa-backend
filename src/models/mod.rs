@@ -1,4 +1,5 @@
 pub mod ban;
+pub mod config_validation;
 pub mod defaults;
 pub mod log;
 pub mod player;
