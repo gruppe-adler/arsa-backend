@@ -184,6 +184,7 @@ async fn main() -> anyhow::Result<()> {
     db.get_schema_registry(module_path!().split("::").next().unwrap())
         .sync(&db)
         .await?;
+    models::startup_parameters::migrate_stored_values(&db).await?;
 
     // Cleanup pull logs
     models::pull_log::Entity::delete_many()

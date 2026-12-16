@@ -3,6 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 
 use crate::endpoints::server::Branch;
+pub use crate::models::startup_parameters::{self, StartupParameter, StartupParameterWrapper};
 
 pub fn deserialize_uuid<'de, D>(deserializer: D) -> Result<Uuid, D::Error>
 where
@@ -35,14 +36,14 @@ pub struct Model {
 
     pub config: ServerConfig,
 
-    #[serde(flatten)]
+    #[serde(
+        rename = "startupParameters",
+        default,
+        serialize_with = "startup_parameters::serialize",
+        deserialize_with = "startup_parameters::deserialize"
+    )]
+    #[schema(value_type = Vec<StartupParameter>, required = true)]
     pub startup_parameters_wrapper: StartupParameterWrapper,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, FromJsonQueryResult, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct StartupParameterWrapper {
-    pub startup_parameters: Vec<StartupParameter>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}
@@ -74,23 +75,6 @@ pub struct Mod {
 pub struct PlayerIdentityId {
     pub name: String,
     pub identity_id: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, FromJsonQueryResult, PartialEq, Eq, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct StartupParameter {
-    pub parameter: String,
-    pub tooltip: String,
-    pub enabled: bool,
-    #[serde(rename = "type")]
-    pub param_type: String, // "number" | "string" | "select"
-    pub value: Option<serde_json::Value>, // Can be number, string, or null
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub value_list: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub min_val: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_val: Option<i32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, FromJsonQueryResult, PartialEq, Eq, ToSchema)]
