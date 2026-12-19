@@ -27,7 +27,7 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, format,
     path::{Component, PathBuf},
     sync::{Arc, LazyLock},
@@ -1927,6 +1927,9 @@ pub async fn create_server_container(
 ///
 /// A minimum grass distance of 0 means no minimum. The game server only takes 50 to 150 and doesn't
 /// start with a 0, so the entry is left out then.
+///
+/// Every mod is written once, at its first position and with its first version. Stored configs can
+/// hold the same mod several times.
 fn container_config(config: &models::server::ServerConfig) -> Result<Value, serde_json::Error> {
     let mut written = serde_json::to_value(config)?;
     written["rcon"]["permission"] = "admin".into();
@@ -1935,6 +1938,14 @@ fn container_config(config: &models::server::ServerConfig) -> Result<Value, serd
     {
         properties.remove("serverMinGrassDistance");
     }
+    let mut seen = HashSet::new();
+    let mods: Vec<_> = config
+        .game
+        .mods
+        .iter()
+        .filter(|m| seen.insert(m.mod_id.to_ascii_uppercase()))
+        .collect();
+    written["game"]["mods"] = serde_json::to_value(mods)?;
     Ok(written)
 }
 
@@ -1982,6 +1993,40 @@ mod tests {
         assert!(!properties.contains_key("serverMinGrassDistance"));
         // Only that entry is left out.
         assert!(properties.contains_key("serverMaxViewDistance"));
+    }
+
+    #[test]
+    fn container_config_lists_every_mod_once() {
+        let seed: crate::models::defaults::Model =
+            serde_json::from_str(include_str!("defaults_seed.json")).unwrap();
+        let mut config = seed.config;
+        let entry = |id: &str, version: Option<&str>| crate::models::server::Mod {
+            mod_id: id.into(),
+            name: "Mod".into(),
+            version: version.map(Into::into),
+            required: Some(true),
+        };
+        config.game.mods = vec![
+            entry("5965550F24A0C152", Some("1.0.0")),
+            entry("595F2BF2F44836FB", None),
+            entry("5965550F24A0C152", Some("2.0.0")),
+            entry("595f2bf2f44836fb", None),
+            entry("1337C0DE5DABBEEF", None),
+        ];
+
+        let written = container_config(&config).unwrap();
+
+        // The first entry of each mod stays, in the same order.
+        assert_eq!(
+            written["game"]["mods"],
+            serde_json::json!([
+                {"modId": "5965550F24A0C152", "name": "Mod", "version": "1.0.0", "required": true},
+                {"modId": "595F2BF2F44836FB", "name": "Mod", "required": true},
+                {"modId": "1337C0DE5DABBEEF", "name": "Mod", "required": true},
+            ])
+        );
+        // The stored config stays as it was.
+        assert_eq!(config.game.mods.len(), 5);
     }
 
     #[tokio::test]
