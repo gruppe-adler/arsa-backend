@@ -67,18 +67,17 @@ impl ServerConfig {
     pub fn problems(&self) -> Vec<String> {
         let mut p = Problems(Vec::new());
 
-        p.ipv4("bindAddress", &self.bind_address);
+        // bindAddress, a2s.address and rcon.address aren't checked: the container always gets
+        // 0.0.0.0.
         p.range("bindPort", self.bind_port, 1, u16::MAX);
         if !self.public_address.is_empty() {
             p.ipv4("publicAddress", &self.public_address);
         }
         p.range("publicPort", self.public_port, 1, u16::MAX);
 
-        p.ipv4("a2s.address", &self.a2s.address);
         p.range("a2s.port", self.a2s.port, 1, u16::MAX);
 
         let rcon = &self.rcon;
-        p.ipv4("rcon.address", &rcon.address);
         p.range("rcon.port", rcon.port, 1, u16::MAX);
         if !rcon.password.is_empty() {
             if rcon.password.chars().count() < 3 {
@@ -238,7 +237,6 @@ mod tests {
     #[test]
     fn names_every_problem() {
         let mut config = seed_config();
-        config.bind_address = "localhost".into();
         config.bind_port = 0;
         config.public_address = "1.2.3".into();
         config.rcon.password = "a b".into();
@@ -269,7 +267,6 @@ mod tests {
         assert_eq!(
             fields,
             [
-                "bindAddress",
                 "bindPort",
                 "publicAddress",
                 "rcon.password",
