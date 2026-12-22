@@ -1922,8 +1922,16 @@ pub async fn create_server_container(
     Ok(())
 }
 
+/// The address that means all interfaces.
+const LISTEN_ALL: &str = "0.0.0.0";
+
 /// The config the server container gets. RCON always runs with `admin` permission: ARSA is the
 /// only RCON client and decides itself which of its users may run which command.
+///
+/// The game, RCON and A2S always listen on all interfaces. The server runs on a Docker bridge
+/// network, where the host's addresses don't exist in the container: binding to one of them makes
+/// the game turn RCON or A2S off, or fail to listen at all. Docker port publishing decides who can
+/// reach them from outside.
 ///
 /// A minimum grass distance of 0 means no minimum. The game server only takes 50 to 150 and doesn't
 /// start with a 0, so the entry is left out then.
@@ -1933,6 +1941,9 @@ pub async fn create_server_container(
 fn container_config(config: &models::server::ServerConfig) -> Result<Value, serde_json::Error> {
     let mut written = serde_json::to_value(config)?;
     written["rcon"]["permission"] = "admin".into();
+    written["bindAddress"] = LISTEN_ALL.into();
+    written["rcon"]["address"] = LISTEN_ALL.into();
+    written["a2s"]["address"] = LISTEN_ALL.into();
     if config.game.game_properties.server_min_grass_distance == 0
         && let Some(properties) = written["game"]["gameProperties"].as_object_mut()
     {
@@ -1972,6 +1983,25 @@ mod tests {
         assert_eq!(written["rcon"]["password"], config.rcon.password);
         // The stored config stays as it was.
         assert_eq!(config.rcon.permission, "monitor");
+    }
+
+    #[test]
+    fn container_listens_on_all_interfaces() {
+        let seed: crate::models::defaults::Model =
+            serde_json::from_str(include_str!("defaults_seed.json")).unwrap();
+        let mut config = seed.config;
+        config.bind_address = "203.0.113.7".to_string();
+        config.rcon.address = "203.0.113.7".to_string();
+        config.a2s.address = "127.0.0.1".to_string();
+
+        let written = container_config(&config).unwrap();
+
+        assert_eq!(written["bindAddress"], "0.0.0.0");
+        assert_eq!(written["rcon"]["address"], "0.0.0.0");
+        assert_eq!(written["a2s"]["address"], "0.0.0.0");
+        assert_eq!(written["bindPort"], config.bind_port);
+        assert_eq!(written["rcon"]["port"], config.rcon.port);
+        assert_eq!(written["a2s"]["port"], config.a2s.port);
     }
 
     #[test]
