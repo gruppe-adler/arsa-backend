@@ -19,7 +19,7 @@ use regex::Regex;
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::Set,
-    ColumnTrait, DeriveActiveEnum, EntityTrait, EnumIter, QueryFilter,
+    DeriveActiveEnum, EntityTrait, EnumIter,
     entity::prelude::StringLen,
     prelude::Uuid,
     sea_query::{self},
@@ -199,11 +199,11 @@ async fn get_profile_file_path(uuid: &Uuid, user_input: &str) -> Result<PathBuf,
     }
 }
 
-async fn get_addons_path(uuid: &Uuid) -> Result<PathBuf, ArsaError> {
+pub(crate) async fn get_addons_path(uuid: &Uuid) -> Result<PathBuf, ArsaError> {
     Ok(get_profiles_path(uuid).await?.join("addons"))
 }
 
-async fn get_server_path(uuid: &Uuid) -> Result<PathBuf, ArsaError> {
+pub(crate) async fn get_server_path(uuid: &Uuid) -> Result<PathBuf, ArsaError> {
     Ok(get_base_path().await?.join(uuid.to_string()))
 }
 
@@ -688,7 +688,7 @@ pub async fn get_stats(
     Err(ArsaError::NotFound)
 }
 
-async fn get_size_from_path(path: &PathBuf) -> Result<u64, ArsaError> {
+pub(crate) async fn get_size_from_path(path: &PathBuf) -> Result<u64, ArsaError> {
     Ok(if path.exists() { get_size(path)? } else { 0 })
 }
 
@@ -1518,41 +1518,82 @@ pub async fn put_server(
     Ok(AppJson(SuccessResponse { success: true }))
 }
 
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct DeleteServerParams {
+    /// Delete the server and its files for good instead of archiving it
+    #[serde(default)]
+    pub permanent: bool,
+}
+
 #[utoipa::path(
     delete,
     tag = "server",
     path = "/{id}",
-    params(IdParams),
+    params(IdParams, DeleteServerParams),
     responses(
-        (status = OK, description = "Server was deleted", body = SuccessResponse),
+        (status = OK, description = "The server was stopped and archived, or deleted for good", body = SuccessResponse),
         (status = NOT_FOUND, description = "Server was not found", body = ErrorResponse)
     )
 )]
 pub async fn delete_server(
     State(state): State<Arc<AppState>>,
     Path(IdParams { id }): Path<IdParams>,
+    Query(DeleteServerParams { permanent }): Query<DeleteServerParams>,
     Extension(claims): Extension<super::auth::Claims>,
 ) -> Result<AppJson<SuccessResponse>, ArsaError> {
-    let delete_result = models::server::Entity::delete_by_id(id)
-        .exec(&state.db)
-        .await?;
-    if delete_result.rows_affected == 0 {
-        return Err(ArsaError::NotFound);
-    }
-    models::ban::Entity::delete_many()
-        .filter(models::ban::Column::ServerId.eq(id))
-        .exec(&state.db)
-        .await?;
+    let server = models::server::Entity::find_by_id(id)
+        .one(&state.db)
+        .await?
+        .ok_or(ArsaError::NotFound)?;
 
-    let _ = log_action(
-        &state,
-        LogAction::ServerDeleted,
-        Some(id),
-        Some(claims.get_user()),
-    )
-    .await;
+    // Without its row nothing could stop the container any more, so it goes first.
+    remove_server_container(&state, &id).await?;
+
+    let user = claims.get_user();
+    if permanent {
+        models::server::Entity::delete_by_id(id)
+            .exec(&state.db)
+            .await?;
+        super::archive::delete_server_data(&state, &id).await?;
+        let _ = log_action(&state, LogAction::ServerDeleted, Some(id), Some(user)).await;
+    } else {
+        super::archive::archive_server(&state, server, Some(user.clone())).await?;
+        let _ = log_action(&state, LogAction::ServerArchived, Some(id), Some(user)).await;
+    }
 
     Ok(AppJson(SuccessResponse { success: true }))
+}
+
+/// Stops the server's watcher and its container, then removes the container.
+/// A server that never ran has no container, which is fine.
+async fn remove_server_container(state: &Arc<AppState>, id: &Uuid) -> Result<(), ArsaError> {
+    if let Some(cancel_token) = state.watchers.write().await.remove(id) {
+        cancel_token.cancel();
+    }
+    // The container's die event can't name the server once the container is gone, so this
+    // doesn't wait for it.
+    crate::rcon::stop_session(state, *id).await;
+    crate::server_query::stop_poller(state, *id).await;
+
+    let container_name = id.to_string();
+    // Stop first so the game shuts down cleanly; stopping a container that isn't running fails, which is fine.
+    let _ = state.docker.stop_container(&container_name, None).await;
+
+    match state
+        .docker
+        .remove_container(
+            &container_name,
+            Some(RemoveContainerOptionsBuilder::new().force(true).build()),
+        )
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[utoipa::path(
@@ -1960,7 +2001,7 @@ fn container_config(config: &models::server::ServerConfig) -> Result<Value, serd
     Ok(written)
 }
 
-async fn create_dirs(uuid: Uuid) -> Result<(), ArsaError> {
+pub(crate) async fn create_dirs(uuid: Uuid) -> Result<(), ArsaError> {
     fs::create_dir_all(get_config_path(&uuid).await?).await?;
     fs::create_dir_all(get_profiles_path(&uuid).await?).await?;
     Ok(())

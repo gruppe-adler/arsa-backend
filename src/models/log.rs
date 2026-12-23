@@ -28,6 +28,10 @@ pub enum LogAction {
     ImagePullFinished,
     #[sea_orm(num_value = 9)]
     ImagePullFailed,
+    #[sea_orm(num_value = 10)]
+    ServerArchived,
+    #[sea_orm(num_value = 11)]
+    ServerRestored,
 }
 
 #[sea_orm::model]

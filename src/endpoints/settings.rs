@@ -66,6 +66,7 @@ pub async fn put_settings(
     let settings = models::settings::ActiveModel {
         id: Set(SETTINGS_ID),
         port_groups_only: Set(params.port_groups_only),
+        archive_retention_days: Set(params.archive_retention_days),
     };
     let saved = if exists {
         settings.update(&state.db).await?
