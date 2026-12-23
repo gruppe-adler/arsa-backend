@@ -1,3 +1,4 @@
+pub mod archived_server;
 pub mod ban;
 pub mod config_validation;
 pub mod defaults;

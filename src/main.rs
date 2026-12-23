@@ -45,8 +45,8 @@ use uuid::Uuid;
 use crate::{
     config::AppConfig,
     endpoints::{
-        auth::*, defaults::*, image::*, log::*, port_group::*, rcon::*, server::*, settings::*,
-        workshop::*,
+        archive::*, auth::*, defaults::*, image::*, log::*, port_group::*, rcon::*, server::*,
+        settings::*, workshop::*,
     },
     middleware::{auth_middleware, origin_middleware, session_claims},
     models::{
@@ -246,13 +246,19 @@ async fn main() -> anyhow::Result<()> {
 
     let settings_routes = OpenApiRouter::new().routes(routes!(get_settings, put_settings));
 
+    let archive_routes = OpenApiRouter::new()
+        .routes(routes!(get_archived_servers))
+        .routes(routes!(delete_archived_server))
+        .routes(routes!(restore_archived_server));
+
     let api_routes_v2 = OpenApiRouter::new()
         .nest("/v2", server_routes)
         .nest("/v2", workshop_routes)
         .nest("/v2", log_routes)
         .nest("/v2", defaults_routes)
         .nest("/v2", port_group_routes)
-        .nest("/v2", settings_routes);
+        .nest("/v2", settings_routes)
+        .nest("/v2", archive_routes);
 
     let (tx, _rx) = broadcast::channel(50);
     let app_state = Arc::new(AppState {
@@ -301,6 +307,7 @@ async fn main() -> anyhow::Result<()> {
     let router = router.merge(SwaggerUi::new("/swagger-ui").url("/apidoc/openapi.json", api));
 
     let (watch_handle, watch_token) = watch_containers(&app_state);
+    let purge_handle = spawn_archive_purge(app_state.clone());
 
     let listener = tokio::net::TcpListener::bind(&config.bind_address)
         .await
@@ -315,6 +322,7 @@ async fn main() -> anyhow::Result<()> {
     println!("Shutting down...");
     watch_token.cancel();
     let _ = watch_handle.await;
+    purge_handle.abort();
 
     Ok(())
 }

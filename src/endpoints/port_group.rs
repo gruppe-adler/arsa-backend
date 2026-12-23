@@ -720,6 +720,7 @@ mod tests {
         models::settings::ActiveModel {
             id: Set(models::settings::SETTINGS_ID),
             port_groups_only: Set(on),
+            ..Default::default()
         }
         .insert(&state.db)
         .await
